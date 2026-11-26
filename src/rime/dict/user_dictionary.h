@@ -7,11 +7,16 @@
 #ifndef RIME_USER_DICTIONARY_H_
 #define RIME_USER_DICTIONARY_H_
 
+#include <string_view>
 #include <time.h>
+#ifndef RIME_USER_DICT_CACHE_ENABLED
+#define RIME_USER_DICT_CACHE_ENABLED 1
+#endif
 #include <rime/common.h>
 #include <rime/component.h>
 #include <rime/dict/user_db.h>
 #include <rime/dict/vocabulary.h>
+#include <unordered_map>
 
 namespace rime {
 
@@ -53,6 +58,7 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
 
   void Attach(const an<Table>& table, const an<Prism>& prism);
   bool Load();
+  bool Reload();
   bool loaded() const;
   bool readonly() const;
 
@@ -91,12 +97,48 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
   bool Initialize();
   bool FetchTickCount();
   bool TranslateCodeToString(const Code& code, string* result);
+  struct CacheEntry {
+    string code;
+    string text;
+    double dee=0;
+    int commits=0;
+    TickCount tick=0;
+    bool operator<(const CacheEntry& o) const { return code < o.code; }
+  };
+  struct PendingUpdate {
+    enum Type { kAdd, kUpdate, kDelete };
+    Type type=kAdd;
+    string code, text;
+    double dee=0; int commits=0; TickCount tick=0;
+  };
+  struct CacheState {
+    TickCount built_tick=0;
+    bool built=false;
+    std::string blob;
+    vector<CacheEntry> cache;
+    std::unordered_map<string, PendingUpdate> pending;
+  };
   void DfsLookup(const SyllableGraph& syll_graph,
                  size_t current_pos,
                  const string& current_prefix,
                  DfsState* state);
+  bool BuildCache();
+  void CacheLookup(const SyllableGraph& syll_graph,
+                   size_t current_pos,
+                   const string& current_prefix,
+                   DfsState* state);
+  void RecruitCacheEntry(const CacheEntry& entry, size_t end_pos,
+                         const Code& code, TickCount present_tick,
+                         double credibility, double quality_len,
+                         hash_map<int, DictEntryList>* result);
+  void RecruitPredictiveEntry(const CacheEntry& entry, size_t end_pos,
+                              size_t matching_code_size, TickCount present_tick,
+                              double credibility, double quality_len,
+                              hash_map<int, DictEntryList>* result);
+  bool starts_with(string s, const string& prefix) const;
 
  private:
+  an<CacheState> cache_state_;
   string name_;
   an<Db> db_;
   an<Table> table_;
