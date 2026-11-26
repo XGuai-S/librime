@@ -10,8 +10,7 @@ namespace rime {
 
 static an<Candidate> UnpackShadowCandidate(const an<Candidate>& cand) {
   auto shadow = As<ShadowCandidate>(cand);
-  // (tail-)recursively unpack Shadow (#1275)
-  return shadow ? UnpackShadowCandidate(shadow->item()) : cand;
+  return shadow ? shadow->item() : cand;
 }
 
 // 对实现 genuine() 虚协议的装饰型包装继续解包（仅外层追加，逐层透传）。

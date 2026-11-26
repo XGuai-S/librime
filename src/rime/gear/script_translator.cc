@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright RIME Developers
 // Distributed under the BSD License
 //
@@ -57,6 +57,7 @@ struct T9IncTimer {
 #else
 #define T9_INC_LOG(fmt, ...) do { } while (0)
 struct T9IncTimer { explicit T9IncTimer(const char*) {} };
+namespace rime {
 #endif
 
 namespace {
