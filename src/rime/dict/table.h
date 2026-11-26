@@ -9,26 +9,20 @@
 #define RIME_TABLE_H_
 
 #include <cstring>
+#include <functional>
 #include <rime/common.h>
+#include <rime/dict/compact_entries.h>
 #include <rime/dict/mapped_file.h>
 #include <rime/dict/vocabulary.h>
 #include <rime/dict/string_table.h>
 
-#define RIME_TABLE_UNION(U, V, A, a, B, b)      \
-  struct U {                                    \
-    V value;                                    \
-    const A& a() const {                        \
-      return *reinterpret_cast<const A*>(this); \
-    }                                           \
-    const B& b() const {                        \
-      return *reinterpret_cast<const B*>(this); \
-    }                                           \
-    A& a() {                                    \
-      return *reinterpret_cast<A*>(this);       \
-    }                                           \
-    B& b() {                                    \
-      return *reinterpret_cast<B*>(this);       \
-    }                                           \
+#define RIME_TABLE_UNION(U, V, A, a, B, b)                           \
+  struct U {                                                         \
+    V value;                                                         \
+    const A& a() const { return *reinterpret_cast<const A*>(this); } \
+    const B& b() const { return *reinterpret_cast<const B*>(this); } \
+    A& a() { return *reinterpret_cast<A*>(this); }                   \
+    B& b() { return *reinterpret_cast<B*>(this); }                   \
   }
 
 namespace rime {
@@ -191,12 +185,18 @@ class TableQuery {
 class Table : public MappedFile {
  public:
   RIME_DLL Table(const path& file_path);
-  virtual ~Table();
+  RIME_DLL virtual ~Table();
 
   RIME_DLL bool Load();
   RIME_DLL bool Save();
   RIME_DLL bool Build(const Syllabary& syllabary,
-                      const Vocabulary& vocabulary,
+                      Vocabulary& vocabulary,
+                      size_t num_entries,
+                      uint32_t dict_file_checksum = 0,
+                      bool release_vocabulary = false,
+                      const std::function<bool()>& on_vocabulary_indexed = {});
+  RIME_DLL bool Build(const Syllabary& syllabary,
+                      const CompactDictEntryList& entries,
                       size_t num_entries,
                       uint32_t dict_file_checksum = 0);
 
@@ -225,7 +225,14 @@ class Table : public MappedFile {
   table::Metadata* metadata() const { return metadata_; }
 
  private:
+  // Common file/metadata/syllabary setup shared by both Build() overloads.
+  bool BeginBuild(const Syllabary& syllabary,
+                  size_t num_entries,
+                  uint32_t dict_file_checksum);
+  bool FinishBuild();
   table::Index* BuildIndex(const Vocabulary& vocabulary, size_t num_syllables);
+  table::Index* BuildIndex(const CompactDictEntryList& entries,
+                           size_t num_syllables);
   table::HeadIndex* BuildHeadIndex(const Vocabulary& vocabulary,
                                    size_t num_syllables);
   table::TrunkIndex* BuildTrunkIndex(const Code& prefix,
@@ -237,10 +244,15 @@ class Table : public MappedFile {
                         map<string, int>* index_data);
   Array<table::Entry>* BuildEntryArray(const ShortDictEntryList& entries);
   bool BuildEntryList(const ShortDictEntryList& src, List<table::Entry>* dest);
+  bool BuildEntryList(const CompactDictEntryList& src,
+                      size_t begin,
+                      size_t end,
+                      List<table::Entry>* dest);
   bool BuildEntry(const ShortDictEntry& dict_entry, table::Entry* entry);
 
   string GetString(const table::StringType& x);
   bool AddString(const string& src, table::StringType* dest, double weight);
+  bool AddString(std::string_view src, table::StringType* dest, double weight);
   bool OnBuildStart();
   bool OnBuildFinish();
   bool OnLoad();

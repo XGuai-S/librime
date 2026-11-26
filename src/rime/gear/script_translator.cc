@@ -1,4 +1,4 @@
-//
+﻿//
 // Copyright RIME Developers
 // Distributed under the BSD License
 //
@@ -31,12 +31,12 @@
 // static const char* quote_left = "\xef\xbc\x88";
 // static const char* quote_right = "\xef\xbc\x89";
 
-namespace rime {
-
-// 增量命中/回退诊断日志直出 logcat（glog 未桥接 android log）
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include <chrono>
+namespace rime {
+
+// 增量命中/回退诊断日志直出 logcat（glog 未桥接 android log）
 #define T9_INC_LOG(fmt, ...)                                         \
   __android_log_print(ANDROID_LOG_INFO, "RimePerf", "[T9Inc] " fmt,   \
                       ##__VA_ARGS__)

@@ -8,12 +8,85 @@
 #include <fstream>
 #include <utility>
 #include <boost/algorithm/string.hpp>
+#include <boost/version.hpp>
+#if BOOST_VERSION >= 108100
+#include <boost/unordered/unordered_flat_set.hpp>
+#endif
 #include <rime/algo/strings.h>
 #include <rime/dict/dict_settings.h>
 #include <rime/dict/entry_collector.h>
 #include <rime/dict/preset_vocabulary.h>
 
 namespace rime {
+
+namespace {
+
+struct DictRow {
+  std::string_view text;
+  std::string_view code;
+  std::string_view weight;
+  std::string_view stem;
+  int num_columns = 0;
+};
+
+// Splits a tab-separated row into the columns we are interested in without
+// copying the whole line. The returned views are valid until the input line is
+// modified or destroyed.
+DictRow ParseDictRow(std::string_view line,
+                     int text_column,
+                     int code_column,
+                     int weight_column,
+                     int stem_column) {
+  DictRow row;
+  int column = 0;
+  size_t start = 0;
+  while (true) {
+    size_t end = line.find('\t', start);
+    std::string_view field = line.substr(start, end == std::string_view::npos
+                                                    ? std::string_view::npos
+                                                    : end - start);
+    if (column == text_column)
+      row.text = field;
+    if (column == code_column)
+      row.code = field;
+    if (column == weight_column)
+      row.weight = field;
+    if (column == stem_column)
+      row.stem = field;
+    ++column;
+    if (end == std::string_view::npos)
+      break;
+    start = end + 1;
+  }
+  row.num_columns = column;
+  return row;
+}
+
+struct EntryKey {
+  const RawDictEntry* entry;
+
+  bool operator==(const EntryKey& other) const {
+    return entry->text == other.entry->text && entry->code == other.entry->code;
+  }
+
+  friend size_t hash_value(const EntryKey& key) {
+    return boost::hash_value(std::tie(key.entry->text, key.entry->code));
+  }
+};
+
+#if BOOST_VERSION >= 108100
+using SeenSyllableSet = boost::unordered_flat_set<EntryKey>;
+#else
+using SeenSyllableSet = hash_set<EntryKey>;
+#endif
+
+}  // namespace
+
+static bool has_significant_weight(double weight, double total_weight) {
+  constexpr double kMinSignificantWeightRatio = 0.05;  // 5%
+  // Keep the original comparison semantics, including for NaN values.
+  return !(weight < total_weight * kMinSignificantWeightRatio);
+}
 
 EntryCollector::EntryCollector() {}
 
@@ -56,7 +129,7 @@ void EntryCollector::LoadPresetVocabulary(DictSettings* settings) {
 
 void EntryCollector::Collect(const path& dict_file) {
   LOG(INFO) << "collecting entries from " << dict_file;
-  current_dict_file = dict_file.u8string();
+  current_dict_file = dict_file.to_utf8_string();
   line_number = 0;
   // read table
   std::ifstream fin(dict_file.c_str());
@@ -91,38 +164,26 @@ void EntryCollector::Collect(const path& dict_file) {
       continue;
     }
     // read a dict entry
-    auto row = strings::split(line, "\t");
-    int num_columns = static_cast<int>(row.size());
-    if (num_columns <= text_column || row[text_column].empty()) {
+    DictRow row = ParseDictRow(line, text_column, code_column, weight_column,
+                               stem_column);
+    if (row.num_columns <= text_column || row.text.empty()) {
       LOG(WARNING) << "Missing entry text at #" << num_entries
                    << ", line: " << line_number
                    << " of file: " << current_dict_file << ".";
       continue;
     }
-    const auto& word(row[text_column]);
-    string code_str;
-    string weight_str;
-    string stem_str;
-    if (code_column != -1 && num_columns > code_column &&
-        !row[code_column].empty())
-      code_str = row[code_column];
-    if (weight_column != -1 && num_columns > weight_column &&
-        !row[weight_column].empty())
-      weight_str = row[weight_column];
-    if (stem_column != -1 && num_columns > stem_column &&
-        !row[stem_column].empty())
-      stem_str = row[stem_column];
     // collect entry
-    collection.insert(word);
-    if (!code_str.empty()) {
-      CreateEntry(word, code_str, weight_str);
+    if (preset_vocabulary)
+      collection.emplace(row.text);
+    if (!row.code.empty()) {
+      CreateEntryImpl(row.text, row.code, row.weight);
     } else {
-      encode_queue.push({word, weight_str});
+      encode_queue.emplace(row.text, row.weight);
     }
-    if (!stem_str.empty() && !code_str.empty()) {
-      DLOG(INFO) << "add stem '" << word << "': "
-                 << "[" << code_str << "] = [" << stem_str << "]";
-      stems[word].insert(stem_str);
+    if (!row.stem.empty() && !row.code.empty()) {
+      DLOG(INFO) << "add stem '" << row.text << "': "
+                 << "[" << row.code << "] = [" << row.stem << "]";
+      stems[string(row.text)].insert(string(row.stem));
     }
   }
   fin.close();
@@ -132,6 +193,7 @@ void EntryCollector::Collect(const path& dict_file) {
 }
 
 void EntryCollector::Finish() {
+  DeduplicateEntries();
   while (!encode_queue.empty()) {
     const auto& phrase(encode_queue.front().first);
     const auto& weight_str(encode_queue.front().second);
@@ -151,73 +213,159 @@ void EntryCollector::Finish() {
         LOG(WARNING) << "Encode failure: '" << phrase << "'.";
       }
     }
+    // Finish collection before releasing preset weights used by CreateEntry().
+    preset_vocabulary.reset();
   }
+  // Encoding may add entries. Normally duplicates are caught through the word
+  // map, but re-run deduplication as a safety net for collectors that never
+  // called TranslateWord().
+  DeduplicateEntries();
   decltype(collection)().swap(collection);
   decltype(words)().swap(words);
-  decltype(total_weight)().swap(total_weight);
   LOG(INFO) << "Pass 3: total " << num_entries << " entries collected.";
 }
 
 void EntryCollector::CreateEntry(const string& word,
                                  const string& code_str,
                                  const string& weight_str) {
-  an<RawDictEntry> e = New<RawDictEntry>();
-  e->raw_code.FromString(code_str);
-  e->text = word;
-  e->weight = 0.0;
-  bool scaled = boost::ends_with(weight_str, "%");
+  CreateEntryImpl(word, code_str, weight_str);
+}
+
+void EntryCollector::CreateEntryImpl(std::string_view word,
+                                     std::string_view code_str,
+                                     std::string_view weight_str) {
+  RawCode raw_code;
+  raw_code.FromStringView(code_str);
+  RawDictEntry e;
+  e.text.assign(word);
+  e.code.assign(code_str);
+  e.weight = 0.0;
+  bool scaled = !weight_str.empty() && weight_str.back() == '%';
   if ((weight_str.empty() || scaled) && preset_vocabulary) {
-    preset_vocabulary->GetWeightForEntry(e->text, &e->weight);
+    preset_vocabulary->GetWeightForEntry(e.text, &e.weight);
   }
   if (scaled) {
     double percentage = 100.0;
     try {
-      percentage = std::stod(weight_str.substr(0, weight_str.length() - 1));
+      percentage =
+          std::stod(string(weight_str.substr(0, weight_str.length() - 1)));
     } catch (...) {
       LOG(WARNING) << "invalid entry definition at #" << num_entries
                    << ", line: " << line_number
                    << " of file: " << current_dict_file << ".";
       percentage = 100.0;
     }
-    e->weight *= percentage / 100.0;
+    e.weight *= percentage / 100.0;
   } else if (!weight_str.empty()) {  // absolute weight
     try {
-      e->weight = std::stod(weight_str);
+      e.weight = std::stod(string(weight_str));
     } catch (...) {
       LOG(WARNING) << "invalid entry definition at #" << num_entries
                    << ", line: " << line_number
                    << " of file: " << current_dict_file << ".";
-      e->weight = 0.0;
+      e.weight = 0.0;
     }
   }
   // learn new syllables, or check if syllables are in the fixed syllabary.
-  for (const string& s : e->raw_code) {
+  for (const string& s : raw_code) {
     if (syllabary.find(s) == syllabary.end()) {
       if (build_syllabary) {
         syllabary.insert(s);
       } else {
-        LOG(ERROR) << "dropping entry '" << e->text
+        LOG(ERROR) << "dropping entry '" << e.text
                    << "' with invalid syllable: " << s;
         return;
       }
     }
   }
-  // learn new word
-  bool is_word = (e->raw_code.size() == 1);
-  if (is_word) {
-    auto& weights = words[e->text];
-    if (std::find_if(weights.begin(), weights.end(), [&](const auto& p) {
-          return p.first == code_str;
-        }) != weights.end()) {
-      LOG(WARNING) << "duplicate word definition '" << e->text << "': ["
-                   << code_str << "].";
-      return;
-    }
-    weights.push_back(std::make_pair(code_str, e->weight));
-    total_weight[e->text] += e->weight;
+  // Keep an already-built word map up to date; entries added while encoding
+  // preset phrases must remain visible to subsequent TranslateWord() calls.
+  if (words_built_ && raw_code.size() == 1 &&
+      !AddWordEncoding(&words[e.text], e.code, e.weight)) {
+    LOG(WARNING) << "duplicate word definition '" << e.text << "': [" << e.code
+                 << "].";
+    return;
   }
+  total_text_bytes += e.text.size();
   entries.emplace_back(std::move(e));
   ++num_entries;
+  deduplicated_ = false;
+}
+
+void EntryCollector::DeduplicateEntries() {
+  if (deduplicated_)
+    return;
+  deduplicated_ = true;
+
+  SeenSyllableSet seen;
+  std::vector<char> is_duplicate(entries.size(), 0);
+  size_t num_duplicates = 0;
+
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const auto& entry = entries[i];
+    if (!IsSingleSyllableCode(entry.code)) {
+      continue;
+    }
+    if (!seen.insert(EntryKey{&entry}).second) {
+      is_duplicate[i] = 1;
+      ++num_duplicates;
+      LOG(WARNING) << "duplicate word definition '" << entry.text << "': ["
+                   << entry.code << "].";
+    }
+  }
+
+  if (num_duplicates > 0) {
+    auto write = entries.begin();
+    auto read = entries.begin();
+    for (size_t i = 0; i < entries.size(); ++i, ++read) {
+      if (!is_duplicate[i]) {
+        if (write != read) {
+          *write = std::move(*read);
+        }
+        ++write;
+      }
+    }
+    entries.erase(write, entries.end());
+  }
+
+  num_entries = entries.size();
+}
+
+void EntryCollector::EnsureWords() {
+  if (words_built_)
+    return;
+  DeduplicateEntries();
+  BuildWords();
+  words_built_ = true;
+}
+
+bool EntryCollector::AddWordEncoding(WordEntries* word,
+                                     const string& code,
+                                     double weight) {
+  if (!word->has_encoding) {
+    word->has_encoding = true;
+    word->code = code;
+    word->weight = weight;
+    return true;
+  }
+  const bool duplicate =
+      code == word->code ||
+      std::any_of(word->alternative_encodings.begin(),
+                  word->alternative_encodings.end(),
+                  [&](const auto& p) { return p.first == code; });
+  if (duplicate)
+    return false;
+  word->alternative_encodings.emplace_back(code, weight);
+  return true;
+}
+
+void EntryCollector::BuildWords() {
+  words.reserve(entries.size());
+  for (const auto& e : entries) {
+    if (!IsSingleSyllableCode(e.code))
+      continue;
+    AddWordEncoding(&words[e.text], e.code, e.weight);
+  }
 }
 
 bool EntryCollector::TranslateWord(const string& word, vector<string>* result) {
@@ -228,16 +376,33 @@ bool EntryCollector::TranslateWord(const string& word, vector<string>* result) {
     }
     return true;
   }
+  EnsureWords();
   const auto& w = words.find(word);
   if (w != words.end()) {
-    std::sort(w->second.begin(), w->second.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
-    for (const auto& v : w->second) {
-      const double kMinimalWeight = 0.05;  // 5%
-      double min_weight = total_weight[word] * kMinimalWeight;
-      if (v.second < min_weight)
+    const auto& word_entries = w->second;
+    if (word_entries.alternative_encodings.empty()) {
+      if (has_significant_weight(word_entries.weight, word_entries.weight))
+        result->push_back(word_entries.code);
+      return true;
+    }
+    struct Encoding {
+      std::string_view code;
+      double weight;
+    };
+    vector<Encoding> encodings;
+    encodings.reserve(1 + word_entries.alternative_encodings.size());
+    encodings.push_back({word_entries.code, word_entries.weight});
+    double total_weight = word_entries.weight;
+    for (const auto& extra : word_entries.alternative_encodings) {
+      encodings.push_back({extra.first, extra.second});
+      total_weight += extra.second;
+    }
+    std::sort(encodings.begin(), encodings.end(),
+              [](const auto& a, const auto& b) { return a.code < b.code; });
+    for (const auto& v : encodings) {
+      if (!has_significant_weight(v.weight, total_weight))
         continue;
-      result->push_back(v.first);
+      result->push_back(string(v.code));
     }
     return true;
   }
@@ -252,7 +417,9 @@ void EntryCollector::Dump(const path& file_path) const {
   }
   out << std::endl;
   for (const auto& e : entries) {
-    out << e->text << '\t' << e->raw_code.ToString() << '\t' << e->weight
+    RawCode raw_code;
+    raw_code.FromStringView(e.code);
+    out << e.text << '\t' << raw_code.ToString() << '\t' << e.weight
         << std::endl;
   }
   out.close();

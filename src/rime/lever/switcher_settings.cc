@@ -41,7 +41,7 @@ bool SwitcherSettings::Select(Selection selection) {
   return Customize("schema_list", schema_list);
 }
 
-bool SwitcherSettings::SetHotkeys(const string& hotkeys) {
+bool SwitcherSettings::SetHotkeys(const string&) {
   // TODO: not implemented; validation required
   return false;
 }
@@ -53,7 +53,7 @@ void SwitcherSettings::GetAvailableSchemasFromDirectory(const path& dir) {
   }
   for (fs::directory_iterator it(dir), end; it != end; ++it) {
     path file_path(it->path());
-    if (boost::ends_with(file_path.u8string(), ".schema.yaml")) {
+    if (boost::ends_with(file_path.to_utf8_string(), ".schema.yaml")) {
       Config config;
       if (config.LoadFromFile(file_path)) {
         SchemaInfo info;

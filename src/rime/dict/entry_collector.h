@@ -7,7 +7,17 @@
 #ifndef RIME_ENTRY_COLLECTOR_H_
 #define RIME_ENTRY_COLLECTOR_H_
 
+#include <deque>
 #include <queue>
+#include <string_view>
+#include <boost/version.hpp>
+#if defined(_MSC_VER)
+#include <boost/container/deque.hpp>
+#include <boost/container/options.hpp>
+#endif
+#if BOOST_VERSION >= 108100
+#include <boost/unordered/unordered_flat_map.hpp>
+#endif
 #include <rime/common.h>
 #include <rime/algo/encoder.h>
 #include <rime/dict/dictionary.h>
@@ -15,20 +25,50 @@
 
 namespace rime {
 
+// The code is stored as the original space-separated string; parsing it into
+// RawCode on demand is cheaper than keeping a vector<string> per entry.
 struct RawDictEntry {
-  RawCode raw_code;
   string text;
-  double weight;
+  string code;
+  double weight = 0.0;
 };
 
-// code -> weight
-using WeightMap = map<string, double>;
-// word -> [ { code, weight } ]
 // For the sake of memory usage, don't use word -> { code -> weight } as there
-// may be many words, but may not be many representations for a word
-using WordMap = hash_map<string, vector<pair<string, double>>>;
+// may be many words, but may not be many alternative encodings for a word.
+// The first encoding is stored inline to avoid one heap allocation per word;
+// alternative encodings are rare.
+struct WordEntries {
+  bool has_encoding = false;
+  string code;
+  double weight = 0.0;
+  vector<pair<string, double>> alternative_encodings;
+};
+
+#if BOOST_VERSION >= 108100
+template <class K, class V>
+using WordHashMap = boost::unordered_flat_map<K, V>;
+#else
+template <class K, class V>
+using WordHashMap = hash_map<K, V>;
+#endif
+
+using WordMap = WordHashMap<string, WordEntries>;
 // [ (word, weight), ... ]
 using EncodeQueue = std::queue<pair<string, string>>;
+
+#if defined(_MSC_VER)
+// MSVC's std::deque uses small blocks, which wastes memory for large
+// collections of entries. Use larger blocks there while keeping the standard
+// container elsewhere.
+template <typename T>
+using EntryBuffer = boost::container::deque<
+    T,
+    void,
+    boost::container::deque_options_t<boost::container::block_bytes<4096>>>;
+#else
+template <typename T>
+using EntryBuffer = std::deque<T>;
+#endif
 
 class PresetVocabulary;
 class DictSettings;
@@ -37,8 +77,12 @@ class EntryCollector : public PhraseCollector {
  public:
   Syllabary syllabary;
   bool build_syllabary = true;
-  vector<of<RawDictEntry>> entries;
+  // Entries are consumed from the front during table construction. A deque
+  // releases completed blocks, unlike a vector with a moving cursor.
+  EntryBuffer<RawDictEntry> entries;
   size_t num_entries = 0;
+  // Upper bound of text bytes in entries, used to reserve reverse lookup data.
+  size_t total_text_bytes = 0;
   ReverseLookupTable stems;
 
  public:
@@ -47,6 +91,7 @@ class EntryCollector : public PhraseCollector {
   virtual ~EntryCollector();
 
   void Configure(DictSettings* settings);
+  // Collect all tables in one batch; temporary encoding data is released after.
   void Collect(const vector<path>& dict_files);
 
   // export contents of table and prism to text files
@@ -70,11 +115,25 @@ class EntryCollector : public PhraseCollector {
   EncodeQueue encode_queue;
   set<string /* word */> collection;
   WordMap words;
-  WeightMap total_weight;
+
+ private:
+  void CreateEntryImpl(std::string_view word,
+                       std::string_view code_str,
+                       std::string_view weight_str);
+  // Drop duplicate single-syllable (word, code) pairs, keeping the first
+  // occurrence and the original entry order.
+  void DeduplicateEntries();
+  // Add an encoding to a word; returns false when it is already recorded.
+  bool AddWordEncoding(WordEntries* word, const string& code, double weight);
+  // Build the word -> encodings map only when an encoder actually needs it.
+  void EnsureWords();
+  void BuildWords();
 
  private:
   string current_dict_file;
   size_t line_number;
+  bool deduplicated_ = false;
+  bool words_built_ = false;
 };
 
 }  // namespace rime

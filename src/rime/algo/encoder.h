@@ -8,6 +8,7 @@
 #ifndef RIME_ENCODER_H_
 #define RIME_ENCODER_H_
 
+#include <string_view>
 #include <boost/regex.hpp>
 #include <rime_api.h>
 
@@ -17,7 +18,20 @@ class RawCode : public vector<string> {
  public:
   RIME_DLL string ToString() const;
   RIME_DLL void FromString(const string& code_str);
+  // Internal parsing path; not part of the exported API. The view is consumed
+  // immediately and is not retained.
+  void FromStringView(std::string_view code_str);
 };
+
+// Returns true if `code` consists of exactly one non-empty space-separated
+// token, storing it in `*syllable` when non-null. Returns false otherwise and
+// leaves `*syllable` unchanged. Mirrors RawCode::FromStringView()'s
+// tokenization without allocating.
+bool GetSingleSyllable(std::string_view code, std::string_view* syllable);
+
+inline bool IsSingleSyllableCode(std::string_view code) {
+  return GetSingleSyllable(code, nullptr);
+}
 
 class PhraseCollector {
  public:
@@ -38,7 +52,7 @@ class Encoder {
   Encoder(PhraseCollector* collector) : collector_(collector) {}
   virtual ~Encoder() = default;
 
-  virtual bool LoadSettings(Config* config) { return false; }
+  virtual bool LoadSettings(Config*) { return false; }
 
   virtual bool EncodePhrase(const string& phrase, const string& value) = 0;
 

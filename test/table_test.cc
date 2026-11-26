@@ -5,6 +5,8 @@
 // 2011-07-03 GONG Chen <chen.sst@gmail.com>
 //
 #include <gtest/gtest.h>
+#include <fstream>
+#include <iterator>
 #include <rime/algo/syllabifier.h>
 #include <rime/dict/table.h>
 
@@ -37,36 +39,92 @@ class RimeTableTest : public ::testing::Test {
 
 rime::the<rime::Table> RimeTableTest::table_;
 
+#if !defined(_WIN32) || !defined(RIME_IMPORTS)
+class InspectableTable : public rime::Table {
+ public:
+  using Table::Table;
+  bool has_builder() const { return bool(string_table_builder_); }
+};
+#endif
+
+TEST(TableBuilder, CompactSingleSyllableOutputMatchesVocabulary) {
+  auto compare_outputs = [](bool sort_by_weight, const char* suffix) {
+    const rime::path vocabulary_path{std::string("table_vocabulary_") + suffix +
+                                     ".bin"};
+    const rime::path compact_path{std::string("table_compact_") + suffix +
+                                  ".bin"};
+    rime::Table vocabulary_table(vocabulary_path);
+    rime::Table compact_table(compact_path);
+    vocabulary_table.Remove();
+    compact_table.Remove();
+
+    rime::Syllabary syllabary{"a", "b", "c"};
+    rime::Vocabulary vocabulary;
+    rime::Code a_code;
+    a_code.push_back(0);
+    rime::Code b_code;
+    b_code.push_back(1);
+    vocabulary[0].entries.push_back({"first", a_code, 1.0});
+    vocabulary[0].entries.push_back({"second", a_code, 2.0});
+    vocabulary[1].entries.push_back({"third", b_code, 3.0});
+
+    rime::CompactDictEntryList compact;
+    compact.text = "firstsecondthird";
+    compact.entries = {{0, 5, 0, 1.0}, {5, 6, 0, 2.0}, {11, 5, 1, 3.0}};
+    compact.page_offsets = {0, 2, 3, 3};
+    if (sort_by_weight) {
+      vocabulary.SortHomophones();
+      std::swap(compact.entries[0], compact.entries[1]);
+    }
+
+    EXPECT_TRUE(vocabulary_table.Build(syllabary, vocabulary, 3, 17));
+    EXPECT_TRUE(compact_table.Build(syllabary, compact, 3, 17));
+    EXPECT_TRUE(vocabulary_table.Save());
+    EXPECT_TRUE(compact_table.Save());
+    vocabulary_table.Close();
+    compact_table.Close();
+
+    std::ifstream vocabulary_file(vocabulary_path.c_str(), std::ios::binary);
+    std::ifstream compact_file(compact_path.c_str(), std::ios::binary);
+    std::vector<char> vocabulary_bytes(
+        (std::istreambuf_iterator<char>(vocabulary_file)),
+        std::istreambuf_iterator<char>());
+    std::vector<char> compact_bytes(
+        (std::istreambuf_iterator<char>(compact_file)),
+        std::istreambuf_iterator<char>());
+    EXPECT_EQ(vocabulary_bytes, compact_bytes);
+
+    vocabulary_table.Remove();
+    compact_table.Remove();
+  };
+  compare_outputs(false, "original");
+  compare_outputs(true, "sorted");
+}
+
 void RimeTableTest::PrepareSampleVocabulary(rime::Syllabary& syll,
                                             rime::Vocabulary& voc) {
-  auto d = rime::New<rime::ShortDictEntry>();
+  rime::ShortDictEntry d;
   syll.insert("0");
   // no entries for '0', however
   syll.insert("1");
-  d->code.push_back(1);
-  d->text = "yi";
-  d->weight = 1.0;
+  d.code.push_back(1);
+  d.text = "yi";
+  d.weight = 1.0;
   voc[1].entries.push_back(d);
-  d = rime::New<rime::ShortDictEntry>(*d);
   syll.insert("2");
-  d->code.back() = 2;
-  d->text = "er";
+  d.code.back() = 2;
+  d.text = "er";
   voc[2].entries.push_back(d);
-  d = rime::New<rime::ShortDictEntry>(*d);
-  d->text = "liang";
+  d.text = "liang";
   voc[2].entries.push_back(d);
-  d = rime::New<rime::ShortDictEntry>(*d);
-  d->text = "lia";
+  d.text = "lia";
   voc[2].entries.push_back(d);
-  d = rime::New<rime::ShortDictEntry>(*d);
   syll.insert("3");
-  d->code.back() = 3;
-  d->text = "san";
+  d.code.back() = 3;
+  d.text = "san";
   voc[3].entries.push_back(d);
-  d = rime::New<rime::ShortDictEntry>(*d);
-  d->text = "sa";
+  d.text = "sa";
   voc[3].entries.push_back(d);
-  d = rime::New<rime::ShortDictEntry>(*d);
   syll.insert("4");
   auto lv2 = rime::New<rime::Vocabulary>();
   voc[1].next_level = lv2;
@@ -74,20 +132,18 @@ void RimeTableTest::PrepareSampleVocabulary(rime::Syllabary& syll,
   (*lv2)[2].next_level = lv3;
   auto lv4 = rime::New<rime::Vocabulary>();
   (*lv3)[3].next_level = lv4;
-  d->code.back() = 1;
-  d->code.push_back(2);
-  d->code.push_back(3);
-  d->text = "yi-er-san";
+  d.code.back() = 1;
+  d.code.push_back(2);
+  d.code.push_back(3);
+  d.text = "yi-er-san";
   (*lv3)[3].entries.push_back(d);
-  d = rime::New<rime::ShortDictEntry>(*d);
-  d->code.push_back(4);
-  d->text = "yi-er-san-si";
+  d.code.push_back(4);
+  d.text = "yi-er-san-si";
   (*lv4)[-1].entries.push_back(d);
-  d = rime::New<rime::ShortDictEntry>(*d);
-  d->code.resize(3);
-  d->code.push_back(2);
-  d->code.push_back(1);
-  d->text = "yi-er-san-er-yi";
+  d.code.resize(3);
+  d.code.push_back(2);
+  d.code.push_back(1);
+  d.text = "yi-er-san-er-yi";
   (*lv4)[-1].entries.push_back(d);
 }
 
@@ -96,6 +152,37 @@ TEST_F(RimeTableTest, IntegrityTest) {
   ASSERT_TRUE(bool(table_));
   ASSERT_TRUE(table_->Load());
 }
+
+#if !defined(_WIN32) || !defined(RIME_IMPORTS)
+TEST_F(RimeTableTest, BuilderReleasedAfterSuccessfulRetry) {
+  InspectableTable table(rime::path{"table_retry_test.bin"});
+  table.Remove();
+  rime::Syllabary syll;
+  rime::Vocabulary voc;
+  PrepareSampleVocabulary(syll, voc);
+
+  auto tail = (*(*voc[1].next_level)[2].next_level)[3].next_level;
+  auto entries = std::move((*tail)[-1].entries);
+  tail->erase(-1);
+  EXPECT_FALSE(table.Build(syll, voc, total_num_entries));
+  EXPECT_TRUE(table.has_builder());
+
+  (*tail)[-1].entries = std::move(entries);
+  table.Remove();
+  ASSERT_TRUE(table.Build(syll, voc, total_num_entries));
+  EXPECT_FALSE(table.has_builder());
+  ASSERT_TRUE(table.Save());
+  ASSERT_TRUE(table.Load());
+  auto result = table.QueryWords(2);
+  ASSERT_EQ(3, result.remaining());
+  EXPECT_EQ("er", table.GetEntryText(*result.entry()));
+  ASSERT_TRUE(result.Next());
+  EXPECT_EQ("liang", table.GetEntryText(*result.entry()));
+  ASSERT_TRUE(result.Next());
+  EXPECT_EQ("lia", table.GetEntryText(*result.entry()));
+  table.Remove();
+}
+#endif
 
 TEST_F(RimeTableTest, SimpleQuery) {
   EXPECT_STREQ("0", table_->GetSyllableById(0).c_str());

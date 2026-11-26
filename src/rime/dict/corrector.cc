@@ -196,7 +196,7 @@ Distance EditDistanceCorrector::RestrictedDistance(const std::string& s1,
   auto len1 = s1.size(), len2 = s2.size();
   vector<size_t> d((len1 + 1) * (len2 + 1));
 
-  auto index = [len1, len2](size_t i, size_t j) { return i * (len2 + 1) + j; };
+  auto index = [len2](size_t i, size_t j) { return i * (len2 + 1) + j; };
 
   d[0] = 0;
   for (size_t i = 1; i <= len1; ++i)
@@ -207,9 +207,10 @@ Distance EditDistanceCorrector::RestrictedDistance(const std::string& s1,
   for (size_t i = 1; i <= len1; ++i) {
     auto min_d = threshold + 1;
     for (size_t j = 1; j <= len2; ++j) {
-      d[index(i, j)] = (std::min)(
-          {d[index(i - 1, j)] + 2, d[index(i, j - 1)] + 2,
-           d[index(i - 1, j - 1)] + SubstCost(s1[i - 1], s2[j - 1])});
+      d[index(i, j)] =
+          (std::min)({d[index(i - 1, j)] + 2, d[index(i, j - 1)] + 2,
+                      d[index(i - 1, j - 1)] +
+                          SubstCost(s1[i - 1], s2[j - 1])});
       if (i > 1 && j > 1 && s1[i - 2] == s2[j - 1] && s1[i - 1] == s2[j - 2]) {
         d[index(i, j)] = (std::min)(d[index(i, j)], d[index(i - 2, j - 2)] + 2);
       }
@@ -298,7 +299,7 @@ CorrectorComponent::CorrectorComponent()
     : resolver_(Service::instance().CreateDeployedResourceResolver(
           {"corrector", "", ".correction.bin"})) {}
 
-Corrector* CorrectorComponent::Create(const Ticket& ticket) noexcept {
+Corrector* CorrectorComponent::Create(const Ticket&) noexcept {
   // Don't use edit distance based correction for now.
 #if 0
   if (!ticket.schema) return nullptr;

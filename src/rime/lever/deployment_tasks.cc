@@ -18,20 +18,17 @@
 #include <rime/schema.h>
 #include <rime/service.h>
 #include <rime/setup.h>
-#include <rime/ticket.h>
 #include <rime/algo/fs.h>
 #include <rime/algo/utilities.h>
-#include <rime/dict/dictionary.h>
-#include <rime/dict/dict_compiler.h>
+#include <rime/lever/compile_unit.h>
 #include <rime/lever/deployment_tasks.h>
 #include <rime/lever/user_dict_manager.h>
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 namespace fs = std::filesystem;
 
 namespace rime {
+
+static bool MaybeCreateDirectory(path dir);
 
 DetectModifications::DetectModifications(TaskInitializer arg) {
   try {
@@ -41,7 +38,7 @@ DetectModifications::DetectModifications(TaskInitializer arg) {
   }
 }
 
-bool DetectModifications::Run(Deployer* deployer) {
+bool DetectModifications::Run(Deployer*) {
   time_t last_modified = 0;
   try {
     for (auto dir : data_dirs_) {
@@ -52,8 +49,8 @@ bool DetectModifications::Run(Deployer* deployer) {
         for (fs::directory_iterator iter(p), end; iter != end; ++iter) {
           path entry(iter->path());
           if (fs::is_regular_file(fs::canonical(entry)) &&
-              entry.extension().u8string() == ".yaml" &&
-              entry.filename().u8string() != "user.yaml") {
+              entry.extension().to_utf8_string() == ".yaml" &&
+              entry.filename().to_utf8_string() != "user.yaml") {
             last_modified =
                 (std::max)(last_modified,
                            filesystem::to_time_t(fs::last_write_time(entry)));
@@ -81,7 +78,6 @@ bool DetectModifications::Run(Deployer* deployer) {
 
 bool InstallationUpdate::Run(Deployer* deployer) {
   LOG(INFO) << "updating rime installation info.";
-  const path& shared_data_path(deployer->shared_data_dir);
   const path& user_data_path(deployer->user_data_dir);
   if (!fs::exists(user_data_path)) {
     LOG(INFO) << "creating user data dir: " << user_data_path;
@@ -96,7 +92,7 @@ bool InstallationUpdate::Run(Deployer* deployer) {
   string last_distro_code_name;
   string last_distro_version;
   string last_rime_version;
-  if (config.LoadFromFile(installation_info)) {
+  if (config.LoadFromFile(installation_info) && config.IsMap("")) {
     if (config.GetString("installation_id", &installation_id)) {
       LOG(INFO) << "installation info exists. installation id: "
                 << installation_id;
@@ -123,6 +119,8 @@ bool InstallationUpdate::Run(Deployer* deployer) {
     if (config.GetString("rime_version", &last_rime_version)) {
       LOG(INFO) << "previous Rime version: " << last_rime_version;
     }
+  } else {
+    deployer->sync_dir = user_data_path / "sync";
   }
   if (!installation_id.empty() &&
       last_distro_code_name == deployer->distribution_code_name &&
@@ -131,6 +129,9 @@ bool InstallationUpdate::Run(Deployer* deployer) {
     return true;
   }
   LOG(INFO) << "creating installation info.";
+  if (!config.IsMap("")) {
+    config = Config();
+  }
   time_t now = time(NULL);
   string time_str(ctime(&now));
   boost::trim(time_str);
@@ -158,6 +159,8 @@ bool InstallationUpdate::Run(Deployer* deployer) {
     config.SetString("distribution_version", deployer->distribution_version);
     LOG(INFO) << "distribution version: " << deployer->distribution_version;
   }
+  config.SetString("sync_dir", deployer->sync_dir.to_utf8_string());
+  config.SetBool("backup_config_files", deployer->backup_config_files);
   config.SetString("rime_version", RIME_VERSION);
   LOG(INFO) << "Rime version: " << RIME_VERSION;
   return config.SaveToFile(installation_info);
@@ -190,20 +193,22 @@ bool WorkspaceUpdate::Run(Deployer* deployer) {
   LOG(INFO) << "updating schemas.";
   int success = 0;
   int failure = 0;
-  map<string, path> schemas;
+
   the<ResourceResolver> resolver(Service::instance().CreateResourceResolver(
       {"schema_source_file", "", ".schema.yaml"}));
-  auto build_schema = [&](const string& schema_id, bool as_dependency = false) {
-    if (schemas.find(schema_id) != schemas.end())  // already built
+  auto schema_component = Config::Require("schema");
+
+  // Phase 1 (serial): update schema config files and collect compile units.
+  // All accesses to the shared, non-thread-safe component caches happen in
+  // this phase.
+  CompileGraph graph;
+  map<string, path> schemas;
+  auto process_schema = [&](const string& schema_id, bool as_dependency) {
+    if (schemas.find(schema_id) != schemas.end())  // already processed
       return;
     LOG(INFO) << "schema: " << schema_id;
-    path schema_path;
-    if (schemas.find(schema_id) == schemas.end()) {
-      schema_path = resolver->ResolvePath(schema_id);
-      schemas[schema_id] = schema_path;
-    } else {
-      schema_path = schemas[schema_id];
-    }
+    path schema_path = resolver->ResolvePath(schema_id);
+    schemas[schema_id] = schema_path;
     if (schema_path.empty() || !fs::exists(schema_path)) {
       if (as_dependency) {
         LOG(WARNING) << "missing input schema; skipped unsatisfied dependency: "
@@ -214,13 +219,35 @@ bool WorkspaceUpdate::Run(Deployer* deployer) {
       }
       return;
     }
-    the<DeploymentTask> t(new SchemaUpdate(schema_path));
-    if (t->Run(deployer))
-      ++success;
-    else
+    the<DeploymentTask> config_file_update(
+        new ConfigFileUpdate(schema_id + ".schema.yaml", "schema/version"));
+    if (!config_file_update->Run(deployer)) {
       ++failure;
+      return;
+    }
+    the<Config> schema_config(schema_component->Create(schema_id));
+    if (!schema_config) {
+      ++failure;
+      return;
+    }
+    CompileUnit unit;
+    switch (CreateDictionaryCompileUnit(schema_id, std::move(schema_config),
+                                        false, &unit)) {
+      case CompileUnitResult::kTrivial:
+        ++success;  // not requiring a dictionary
+        return;
+      case CompileUnitResult::kError:
+        ++failure;
+        return;
+      case CompileUnitResult::kCreated:
+        if (!graph.AddUnit(std::move(unit))) {
+          LOG(ERROR) << "failed to add compile unit for schema '" << schema_id
+                     << "'.";
+          ++failure;
+        }
+        return;
+    }
   };
-  auto schema_component = Config::Require("schema");
   for (auto it = schema_list->begin(); it != schema_list->end(); ++it) {
     auto item = As<ConfigMap>(*it);
     if (!item)
@@ -229,7 +256,10 @@ bool WorkspaceUpdate::Run(Deployer* deployer) {
     if (!schema_property)
       continue;
     const string& schema_id = schema_property->str();
-    build_schema(schema_id);
+    process_schema(schema_id, false);
+    // the schema's own dictionary is compiled before its direct dependencies,
+    // matching the upstream serial build order (only one level; dependencies
+    // of dependencies are not compiled)
     the<Config> schema_config(schema_component->Create(schema_id));
     if (!schema_config)
       continue;
@@ -238,12 +268,28 @@ bool WorkspaceUpdate::Run(Deployer* deployer) {
         auto dependency = As<ConfigValue>(*d);
         if (!dependency)
           continue;
-        const string& dependency_id = dependency->str();
-        bool as_dependency = true;
-        build_schema(dependency_id, as_dependency);
+        process_schema(dependency->str(), true);
+        if (!graph.AddDependency(schema_id, dependency->str())) {
+          LOG(INFO) << "dependency '" << dependency->str()
+                    << "' has no compile unit; ordering ignored.";
+        }
       }
     }
   }
+
+  // Phase 2: execute the constructed graph of compile units; independent
+  // units may be compiled in parallel.
+  if (!MaybeCreateDirectory(deployer->staging_dir)) {
+    return false;
+  }
+  CompileScheduler scheduler;
+  auto compile_result = scheduler.Run(graph);
+  if (!compile_result) {
+    LOG(ERROR) << "error in compile graph.";
+    return false;
+  }
+  success += compile_result->success;
+  failure += compile_result->failure;
   LOG(INFO) << "finished updating schemas: " << success << " success, "
             << failure << " failure.";
 
@@ -267,8 +313,7 @@ static bool MaybeCreateDirectory(path dir) {
   if (fs::create_directories(dir, ec)) {
     return true;
   }
-
-  if (fs::exists(dir)) {
+  if (!ec) {
     return true;
   }
   LOG(ERROR) << "error creating directory '" << dir << "'.";
@@ -351,33 +396,33 @@ bool SchemaUpdate::Run(Deployer* deployer) {
     // not requiring a dictionary
     return true;
   }
-  Schema schema(schema_id, config.release());
-  the<Dictionary> dict(
-      Dictionary::Require("dictionary")->Create({&schema, "translator"}));
-  if (!dict) {
-    LOG(ERROR) << "Error creating dictionary '" << dict_name << "'.";
-    return false;
-  }
-
   LOG(INFO) << "preparing dictionary '" << dict_name << "'.";
-  const path& user_data_path(deployer->user_data_dir);
   if (!MaybeCreateDirectory(deployer->staging_dir)) {
     return false;
   }
-  DictCompiler dict_compiler(dict.get());
-  if (verbose_) {
-    dict_compiler.set_options(DictCompiler::kRebuild | DictCompiler::kDump);
+  CompileUnit unit;
+  switch (CreateDictionaryCompileUnit(schema_id, std::move(config), verbose_,
+                                      &unit)) {
+    case CompileUnitResult::kTrivial:
+      return true;
+    case CompileUnitResult::kError:
+      return false;
+    case CompileUnitResult::kCreated:
+      break;
   }
-  the<ResourceResolver> resolver(
-      Service::instance().CreateDeployedResourceResolver(
-          {"compiled_schema", "", ".schema.yaml"}));
-  auto compiled_schema = resolver->ResolvePath(schema_id);
-  if (!dict_compiler.Compile(compiled_schema)) {
-    LOG(ERROR) << "dictionary '" << dict_name << "' failed to compile.";
+  CompileGraph graph;
+  if (!graph.AddUnit(std::move(unit))) {
+    LOG(ERROR) << "failed to add compile unit for schema '" << schema_id
+               << "'.";
     return false;
   }
-  LOG(INFO) << "dictionary '" << dict_name << "' is ready.";
-  return true;
+  CompileScheduler scheduler;
+  auto result = scheduler.Run(graph);
+  if (!result) {
+    LOG(ERROR) << "error in compile graph.";
+    return false;
+  }
+  return result->failure == 0;
 }
 
 ConfigFileUpdate::ConfigFileUpdate(TaskInitializer arg) {
@@ -460,7 +505,7 @@ bool PrebuildAllSchemas::Run(Deployer* deployer) {
   for (fs::directory_iterator iter(shared_data_path), end; iter != end;
        ++iter) {
     path entry(iter->path());
-    if (boost::ends_with(entry.filename().u8string(), ".schema.yaml")) {
+    if (boost::ends_with(entry.filename().to_utf8_string(), ".schema.yaml")) {
       the<DeploymentTask> t(new SchemaUpdate(entry));
       if (!t->Run(deployer))
         success = false;
@@ -525,7 +570,7 @@ bool UserDictSync::Run(Deployer* deployer) {
 }
 
 static bool IsCustomizedCopy(const path& file_path) {
-  auto file_name = file_path.filename().u8string();
+  auto file_name = file_path.filename().to_utf8_string();
   if (boost::ends_with(file_name, ".yaml") &&
       !boost::ends_with(file_name, ".custom.yaml")) {
     Config config;
@@ -556,7 +601,7 @@ bool BackupConfigFiles::Run(Deployer* deployer) {
     path entry(iter->path());
     if (!fs::is_regular_file(entry))
       continue;
-    auto file_extension = entry.extension().u8string();
+    auto file_extension = entry.extension().to_utf8_string();
     bool is_yaml_file = file_extension == ".yaml";
     bool is_text_file = file_extension == ".txt";
     if (!is_yaml_file && !is_text_file)
@@ -596,7 +641,7 @@ bool CleanupTrash::Run(Deployer* deployer) {
     path entry(iter->path());
     if (!fs::is_regular_file(entry))
       continue;
-    auto file_name = entry.filename().u8string();
+    auto file_name = entry.filename().to_utf8_string();
     if (file_name == "rime.log" || boost::ends_with(file_name, ".bin") ||
         boost::ends_with(file_name, ".reverse.kct") ||
         boost::ends_with(file_name, ".userdb.kct.old") ||
@@ -624,7 +669,7 @@ bool CleanupTrash::Run(Deployer* deployer) {
 bool CleanOldLogFiles::Run(Deployer* deployer) {
   bool success = true;
 #ifdef RIME_ENABLE_LOGGING
-  if (FLAGS_logtostderr || FLAGS_log_dir.empty()) {
+  if (IsLogToStderr()) {
     return success;
   }
 
@@ -634,7 +679,7 @@ bool CleanOldLogFiles::Run(Deployer* deployer) {
   string today(ymd);
   DLOG(INFO) << "today: " << today;
 
-  vector<string> dirs(google::GetLoggingDirectories());
+  vector<string> dirs(GetLoggingDirectories());
 
   DLOG(INFO) << "scanning " << dirs.size() << " temp directory for log files.";
 
@@ -650,7 +695,7 @@ bool CleanOldLogFiles::Run(Deployer* deployer) {
     try {
       // preparing files
       for (const auto& entry : fs::directory_iterator(dir)) {
-        const string& file_name(entry.path().filename().u8string());
+        const string& file_name(path(entry.path().filename()).to_utf8_string());
         if (entry.is_regular_file() && !entry.is_symlink() &&
             boost::starts_with(file_name, app_name) &&
             boost::ends_with(file_name, ".log") &&
@@ -658,7 +703,8 @@ bool CleanOldLogFiles::Run(Deployer* deployer) {
           files_to_remove.push_back(entry.path());
         } else if (entry.is_symlink()) {
           auto target = fs::read_symlink(entry.path());
-          const string& target_file_name(target.filename().u8string());
+          const string& target_file_name(
+              path(target.filename()).to_utf8_string());
           if (boost::starts_with(target_file_name, app_name) &&
               boost::ends_with(target_file_name, ".log")) {
             files_in_use.insert(target);

@@ -1,4 +1,4 @@
-//
+﻿//
 // Copyright RIME Developers
 // Distributed under the BSD License
 //

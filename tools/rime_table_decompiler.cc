@@ -50,7 +50,7 @@ void access(rime::Table* table,
 void recursion(rime::Table* table,
                rime::TableQuery* query,
                std::ofstream& fout) {
-  for (int i = 0; i < table->metadata()->num_syllables; i++) {
+  for (size_t i = 0; i < table->metadata()->num_syllables; i++) {
     auto accessor = query->Access(i);
     access(table, accessor, fout);
     if (query->Advance(i)) {
@@ -122,7 +122,7 @@ int main(int argc, char* argv[]) {
   fout << "# Rime dictionary\n\n";
   fout << "---\n"
           "name: "
-       << file_path.stem().u8string()
+       << rime::path(file_path).stem().to_utf8_string()
        << "\n"
           "version: \"1.0\"\n"
           "...\n\n";
