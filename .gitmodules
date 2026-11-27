@@ -16,3 +16,6 @@
 [submodule "deps/spdlog"]
 	path = deps/spdlog
 	url = https://github.com/gabime/spdlog.git
+[submodule "glog"]
+	path = deps/glog
+	url = https://github.com/google/glog.git
