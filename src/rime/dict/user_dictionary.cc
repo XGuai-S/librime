@@ -673,7 +673,8 @@ an<UserDictEntryCollector> UserDictionary::Lookup(
   state.accessor->Jump(" ");
   DfsLookup(syll_graph, start_pos, prefix, &state);
 #endif
-  DfsLookup(syll_graph, start_pos, prefix, &state);
+  // 修复：删去此处无条件的 DfsLookup——#if/#else 分支内已按需调用，
+  // 缓存命中时再全表扫描会让 user_dict 缓存（9777cb2）收益归零。
   if (state.query_result.empty())
     return nullptr;
   // sort each group of homophones by weight
