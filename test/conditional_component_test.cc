@@ -11,6 +11,7 @@
 #include <rime/segmentation.h>
 #include <rime/segmentor.h>
 #include <rime/translation.h>
+#include <stdexcept>
 
 using namespace rime;
 
@@ -58,6 +59,28 @@ class CountingFilter : public Filter {
 
 int CountingFilter::calls = 0;
 
+class NullProcessorFactory : public Processor::Component {
+ public:
+  Processor* Create(const Ticket&) override { return nullptr; }
+};
+
+class ThrowingProcessorFactory : public Processor::Component {
+ public:
+  Processor* Create(const Ticket&) override {
+    throw std::runtime_error("injected component factory failure");
+  }
+};
+
+class NonStandardThrowingProcessorFactory : public Processor::Component {
+ public:
+  Processor* Create(const Ticket&) override { throw 7; }
+};
+
+class MismatchedListItem : public ConfigItem {
+ public:
+  MismatchedListItem() : ConfigItem(kList) {}
+};
+
 void SetComponentList(Config* config,
                       const string& path,
                       const string& name,
@@ -102,6 +125,12 @@ class ConditionalComponentTest : public ::testing::Test {
                                   new Component<CountingSegmentor>);
     Registry::instance().Register("test_counting_filter",
                                   new Component<CountingFilter>);
+    Registry::instance().Register("test_null_processor_factory",
+                                  new NullProcessorFactory);
+    Registry::instance().Register("test_throwing_processor_factory",
+                                  new ThrowingProcessorFactory);
+    Registry::instance().Register("test_nonstandard_throwing_processor_factory",
+                                  new NonStandardThrowingProcessorFactory);
     CountingProcessor::calls = 0;
     CountingSegmentor::calls = 0;
     CountingFilter::calls = 0;
@@ -113,6 +142,9 @@ class ConditionalComponentTest : public ::testing::Test {
     Registry::instance().Unregister("test_counting_processor");
     Registry::instance().Unregister("test_counting_segmentor");
     Registry::instance().Unregister("test_counting_filter");
+    Registry::instance().Unregister("test_null_processor_factory");
+    Registry::instance().Unregister("test_throwing_processor_factory");
+    Registry::instance().Unregister("test_nonstandard_throwing_processor_factory");
   }
 
   the<Engine> engine_;
@@ -125,6 +157,7 @@ TEST_F(ConditionalComponentTest, ProcessorCanBeEnabledAndDisabledByOption) {
   SetComponentList(config, "engine/processors", "test_counting_processor",
                    "option_0");
   engine_->ApplySchema(engine_->schema());
+  EXPECT_TRUE(engine_->component_initialization_ok());
 
   EXPECT_FALSE(engine_->ProcessKey(KeyEvent(XK_a, 0)));
   EXPECT_EQ(CountingProcessor::calls, 0);
@@ -326,6 +359,7 @@ TEST_F(ConditionalComponentTest, EmptyWhenDoesNotEnableComponent) {
   processors->Append(conditional_processor);
   engine_->schema()->config()->SetItem("engine/processors", processors);
   engine_->ApplySchema(engine_->schema());
+  EXPECT_FALSE(engine_->component_initialization_ok());
 
   EXPECT_FALSE(engine_->ProcessKey(KeyEvent(XK_a, 0)));
   EXPECT_EQ(CountingProcessor::calls, 0);
@@ -348,8 +382,103 @@ TEST_F(ConditionalComponentTest, UnknownConditionKeyDoesNotEnableComponent) {
   processors->Append(conditional_processor);
   engine_->schema()->config()->SetItem("engine/processors", processors);
   engine_->ApplySchema(engine_->schema());
+  EXPECT_FALSE(engine_->component_initialization_ok());
 
   engine_->context()->set_option("option_0", true);
   EXPECT_FALSE(engine_->ProcessKey(KeyEvent(XK_a, 0)));
   EXPECT_EQ(CountingProcessor::calls, 0);
+}
+
+TEST_F(ConditionalComponentTest, MissingExplicitFactoryFailsInitializationContract) {
+  SetComponentList(engine_->schema()->config(), "engine/processors",
+                   "missing_explicit_processor");
+  engine_->ApplySchema(engine_->schema());
+  EXPECT_FALSE(engine_->component_initialization_ok());
+
+  SetComponentList(engine_->schema()->config(), "engine/processors",
+                   "test_counting_processor");
+  engine_->ApplySchema(engine_->schema());
+  EXPECT_TRUE(engine_->component_initialization_ok());
+}
+
+TEST_F(ConditionalComponentTest, ExplicitEngineListMustBeAList) {
+  engine_->schema()->config()->SetItem(
+      "engine/translators", New<ConfigValue>("not_a_list"));
+  engine_->ApplySchema(engine_->schema());
+  EXPECT_FALSE(engine_->component_initialization_ok());
+}
+
+TEST_F(ConditionalComponentTest, MissingFactoryInEveryEngineListFailsInitialization) {
+  const vector<string> paths = {
+      "engine/processors", "engine/segmentors",
+      "engine/translators", "engine/filters"};
+  for (const auto& path : paths) {
+    for (const auto& reset_path : paths)
+      engine_->schema()->config()->SetItem(reset_path, New<ConfigList>());
+    SetComponentList(engine_->schema()->config(), path,
+                     "missing_explicit_component");
+    engine_->ApplySchema(engine_->schema());
+    EXPECT_FALSE(engine_->component_initialization_ok()) << path;
+  }
+}
+
+TEST_F(ConditionalComponentTest, FactoryRegisteredForWrongTypeFailsInitialization) {
+  SetComponentList(engine_->schema()->config(), "engine/processors",
+                   "test_counting_segmentor");
+  engine_->ApplySchema(engine_->schema());
+  EXPECT_FALSE(engine_->component_initialization_ok());
+}
+
+TEST_F(ConditionalComponentTest, NullListItemFailsInitialization) {
+  auto processors = New<ConfigList>();
+  processors->Append(nullptr);
+  engine_->schema()->config()->SetItem("engine/processors", processors);
+  engine_->ApplySchema(engine_->schema());
+  EXPECT_FALSE(engine_->component_initialization_ok());
+}
+
+TEST_F(ConditionalComponentTest, ListTypeMismatchFailsInitialization) {
+  engine_->schema()->config()->SetItem(
+      "engine/translators", New<MismatchedListItem>());
+  engine_->ApplySchema(engine_->schema());
+  EXPECT_FALSE(engine_->component_initialization_ok());
+}
+
+TEST_F(ConditionalComponentTest, MissingAndEmptyOptionalListsRemainCompatible) {
+  EXPECT_TRUE(engine_->component_initialization_ok());
+  engine_->schema()->config()->SetItem("engine/segmentors", nullptr);
+  engine_->schema()->config()->SetItem("engine/processors", New<ConfigList>());
+  engine_->ApplySchema(engine_->schema());
+  EXPECT_TRUE(engine_->component_initialization_ok());
+}
+
+TEST_F(ConditionalComponentTest, NullFactoryResultFailsAndLaterPrescriptionStillCreates) {
+  auto processors = New<ConfigList>();
+  processors->Append(New<ConfigValue>("test_null_processor_factory"));
+  processors->Append(New<ConfigValue>("test_counting_processor"));
+  engine_->schema()->config()->SetItem("engine/processors", processors);
+  engine_->ApplySchema(engine_->schema());
+
+  EXPECT_FALSE(engine_->component_initialization_ok());
+  EXPECT_FALSE(engine_->ProcessKey(KeyEvent(XK_a, 0)));
+  EXPECT_EQ(CountingProcessor::calls, 1);
+}
+
+TEST_F(ConditionalComponentTest, ThrowingFactoryFailsAndLaterPrescriptionStillCreates) {
+  auto processors = New<ConfigList>();
+  processors->Append(New<ConfigValue>("test_throwing_processor_factory"));
+  processors->Append(New<ConfigValue>("test_counting_processor"));
+  engine_->schema()->config()->SetItem("engine/processors", processors);
+  engine_->ApplySchema(engine_->schema());
+
+  EXPECT_FALSE(engine_->component_initialization_ok());
+  EXPECT_FALSE(engine_->ProcessKey(KeyEvent(XK_a, 0)));
+  EXPECT_EQ(CountingProcessor::calls, 1);
+}
+
+TEST_F(ConditionalComponentTest, NonStandardThrowingFactoryFailsInitialization) {
+  SetComponentList(engine_->schema()->config(), "engine/processors",
+                   "test_nonstandard_throwing_processor_factory");
+  engine_->ApplySchema(engine_->schema());
+  EXPECT_FALSE(engine_->component_initialization_ok());
 }

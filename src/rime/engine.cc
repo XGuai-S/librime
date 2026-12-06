@@ -6,6 +6,7 @@
 //
 #include <cctype>
 #include <chrono>
+#include <exception>
 #include <rime/common.h>
 #include <rime/composition.h>
 #include <rime/context.h>
@@ -100,6 +101,12 @@ class ConcreteEngine : public Engine {
   virtual void ApplySchema(Schema* schema);
   virtual void CommitText(string text);
   virtual void Compose(Context* ctx);
+  bool lua_components_initialized_ok() const override {
+    return lua_components_initialized_ok_;
+  }
+  bool component_initialization_ok() const override {
+    return component_initialization_ok_;
+  }
 
  protected:
   bool ProcessKey(const KeyEvent& key_event, bool synthetic);
@@ -121,6 +128,8 @@ class ConcreteEngine : public Engine {
   vector<of<Formatter>> formatters_;
   vector<of<Processor>> post_processors_;
   an<Switcher> switcher_;
+  bool lua_components_initialized_ok_ = true;
+  bool component_initialization_ok_ = true;
 };
 
 // implementations
@@ -400,6 +409,22 @@ inline bool HasExactKeys(ConfigMap* map, const set<string>& expected_keys) {
   return HasOnlyKeys(map, expected_keys);
 }
 
+inline string DeclaredComponentPrescription(const an<ConfigItem>& item) {
+  if (auto value = As<ConfigValue>(item))
+    return value->str();
+  if (auto map = As<ConfigMap>(item)) {
+    if (auto name = map->GetValue("name"))
+      return name->str();
+  }
+  return string();
+}
+
+inline bool IsLuaComponentPrescription(const string& prescription) {
+  const size_t alias = prescription.find('@');
+  const string component_name = prescription.substr(0, alias);
+  return component_name.compare(0, 4, "lua_") == 0;
+}
+
 constexpr int kMaxConditionDepth = 32;
 
 inline bool ParseCondition(const an<ConfigItem>& item,
@@ -509,53 +534,95 @@ inline void CreateComponentsFromList(
     Config* config,
     const string& config_key,
     const string& component_type,
-    vector<ComponentEntry<T>>& target_collection) {
-  if (auto component_list = config->GetList(config_key)) {
-    size_t n = component_list->size();
-    for (size_t i = 0; i < n; ++i) {
-      string prescription;
-      ComponentEntry<T> entry;
-      if (!ParseComponentSpec<T>(component_list->GetAt(i), &prescription,
-                                 &entry)) {
-        LOG(ERROR) << "invalid " << component_type << " prescription at index "
-                   << i << " in '" << config_key << "'";
-        continue;
-      }
-      Ticket ticket{engine, component_type, prescription};
-      auto c = T::Require(ticket.klass);
-      if (!c) {
-        LOG(ERROR) << "error creating " << component_type << ": '"
-                   << ticket.klass << "'";
-        continue;
-      }
-      const auto create_start = std::chrono::steady_clock::now();
-      auto component = c->Create(ticket);
-      const auto create_cost_us =
-          std::chrono::duration_cast<std::chrono::microseconds>(
-              std::chrono::steady_clock::now() - create_start)
-              .count();
-      const auto create_cost_ms = create_cost_us / 1000.0;
-      LOG(INFO) << "[ComponentTiming] type=" << component_type
-                << " prescription='" << prescription << "'"
-                << " class='" << ticket.klass << "'"
-                << " namespace='" << ticket.name_space << "'"
-                << " cost_us=" << create_cost_us
-                << " cost_ms=" << create_cost_ms
-                << " success=" << (component != nullptr);
-      if (!component) {
-        LOG(ERROR) << "error creating " << component_type << " from ticket: '"
-                   << ticket.klass << "'";
-        continue;
-      }
-      an<T> instance(component);
-      entry.component = instance;
-      UpdateComponentEnabled(entry, engine->context());
-      target_collection.push_back(entry);
+    vector<ComponentEntry<T>>& target_collection,
+    bool* lua_components_initialized_ok,
+    bool* component_initialization_ok) {
+  auto list_item = config->GetItem(config_key);
+  if (!list_item)
+    return;  // missing optional list remains compatible.
+  if (list_item->type() != ConfigItem::kList) {
+    if (component_initialization_ok)
+      *component_initialization_ok = false;
+    LOG(ERROR) << "invalid " << component_type << " prescription list at '"
+               << config_key << "' (expected list)";
+    return;
+  }
+  auto component_list = As<ConfigList>(list_item);
+  if (!component_list) {
+    if (component_initialization_ok)
+      *component_initialization_ok = false;
+    LOG(ERROR) << "invalid " << component_type << " prescription list at '"
+               << config_key << "' (list item type mismatch)";
+    return;
+  }
+  size_t n = component_list->size();
+  for (size_t i = 0; i < n; ++i) {
+    auto item = component_list->GetAt(i);
+    string prescription = DeclaredComponentPrescription(item);
+    auto record_failure = [&]() {
+      if (component_initialization_ok)
+        *component_initialization_ok = false;
+      if (lua_components_initialized_ok && IsLuaComponentPrescription(prescription))
+        *lua_components_initialized_ok = false;
+    };
+    ComponentEntry<T> entry;
+    if (!ParseComponentSpec<T>(item, &prescription, &entry)) {
+      record_failure();
+      LOG(ERROR) << "invalid " << component_type << " prescription at index "
+                 << i << " in '" << config_key << "'";
+      continue;
     }
+    Ticket ticket{engine, component_type, prescription};
+    auto c = T::Require(ticket.klass);
+    if (!c) {
+      record_failure();
+      LOG(ERROR) << "error creating " << component_type << ": '"
+                 << ticket.klass << "'";
+      continue;
+    }
+    const auto create_start = std::chrono::steady_clock::now();
+    T* component = nullptr;
+    try {
+      component = c->Create(ticket);
+    } catch (const std::exception& ex) {
+      record_failure();
+      LOG(ERROR) << "exception creating " << component_type << " from ticket: '"
+                 << ticket.klass << "': " << ex.what();
+      continue;
+    } catch (...) {
+      record_failure();
+      LOG(ERROR) << "unknown exception creating " << component_type
+                 << " from ticket: '" << ticket.klass << "'";
+      continue;
+    }
+    const auto create_cost_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - create_start)
+            .count();
+    const auto create_cost_ms = create_cost_us / 1000.0;
+    LOG(INFO) << "[ComponentTiming] type=" << component_type
+              << " prescription='" << prescription << "'"
+              << " class='" << ticket.klass << "'"
+              << " namespace='" << ticket.name_space << "'"
+              << " cost_us=" << create_cost_us
+              << " cost_ms=" << create_cost_ms
+              << " success=" << (component != nullptr);
+    if (!component) {
+      record_failure();
+      LOG(ERROR) << "error creating " << component_type << " from ticket: '"
+                 << ticket.klass << "'";
+      continue;
+    }
+    an<T> instance(component);
+    entry.component = instance;
+    UpdateComponentEnabled(entry, engine->context());
+    target_collection.push_back(entry);
   }
 }
 
 void ConcreteEngine::InitializeComponents() {
+  lua_components_initialized_ok_ = true;
+  component_initialization_ok_ = true;
   processors_.clear();
   segmentors_.clear();
   translators_.clear();
@@ -580,13 +647,20 @@ void ConcreteEngine::InitializeComponents() {
 
   // Create components using inline template function
   CreateComponentsFromList<Processor>(this, config, "engine/processors",
-                                      "processor", processors_);
+                                      "processor", processors_,
+                                      &lua_components_initialized_ok_,
+                                      &component_initialization_ok_);
   CreateComponentsFromList<Segmentor>(this, config, "engine/segmentors",
-                                      "segmentor", segmentors_);
+                                      "segmentor", segmentors_,
+                                      &lua_components_initialized_ok_,
+                                      &component_initialization_ok_);
   CreateComponentsFromList<Translator>(this, config, "engine/translators",
-                                       "translator", translators_);
+                                       "translator", translators_,
+                                       &lua_components_initialized_ok_,
+                                       &component_initialization_ok_);
   CreateComponentsFromList<Filter>(this, config, "engine/filters", "filter",
-                                   filters_);
+                                   filters_, &lua_components_initialized_ok_,
+                                   &component_initialization_ok_);
   // create formatters
   auto c_formatter = Formatter::Require("shape_formatter");
   if (c_formatter) {

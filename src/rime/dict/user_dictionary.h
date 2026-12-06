@@ -112,9 +112,10 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
     double dee=0; int commits=0; TickCount tick=0;
   };
   struct CacheState {
+    TickCount tick = 0;
+    time_t transaction_time = 0;
     TickCount built_tick=0;
     bool built=false;
-    std::string blob;
     vector<CacheEntry> cache;
     std::unordered_map<string, PendingUpdate> pending;
   };
@@ -127,7 +128,7 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
                    size_t current_pos,
                    const string& current_prefix,
                    DfsState* state);
-  void RecruitCacheEntry(const CacheEntry& entry, size_t end_pos,
+  bool RecruitCacheEntry(const CacheEntry& entry, size_t end_pos,
                          const Code& code, TickCount present_tick,
                          double credibility, double quality_len,
                          hash_map<int, DictEntryList>* result);
@@ -135,7 +136,8 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
                               size_t matching_code_size, TickCount present_tick,
                               double credibility, double quality_len,
                               hash_map<int, DictEntryList>* result);
-  bool starts_with(string s, const string& prefix) const;
+  bool starts_with(const string& s, const string& prefix) const;
+  static an<CacheState> GetCacheState(const an<Db>& db);
 
  private:
   an<CacheState> cache_state_;
@@ -145,8 +147,8 @@ class UserDictionary : public Class<UserDictionary, const Ticket&> {
   an<Prism> prism_;
   hash_map<string, SyllableId> syllabary_;
   hash_map<SyllableId, string> rev_syllabary_;
-  TickCount tick_ = 0;
-  time_t transaction_time_ = 0;
+  TickCount& tick_;
+  time_t& transaction_time_;
 };
 
 class UserDictionaryComponent : public UserDictionary::Component {

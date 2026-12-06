@@ -210,9 +210,9 @@ class Table : public MappedFile {
                       size_t min_end_pos = 0);
   // 多起点查询：一次 BFS 覆盖多个 start（共享音节树遍历），
   // 结果按 start 分组。T9 增量 compose 用它把每键 O(N²) 的
-  // 逐 start 查询降为 O(N)。min_start_pos > 0 时（T9 增量）：
-  // 跳过其下的 start，且 advance 不进入其下的位置——离新桶区域
-  // 超过索引深度可达范围的分支不可能产生待收集的桶。
+  // 逐 start 查询降为 O(N)。min_start_pos 是显式起点/推进下界；
+  // 调用方须确保不会裁掉含 extra_code 的长词。系统词增量查询保持
+  // 此值为 0，由 Dictionary 按完整词尾过滤。
   // 不清理 result（调用方负责），可跨表累加。
   RIME_DLL bool QueryMulti(const SyllableGraph& syll_graph,
                            const vector<size_t>& start_positions,

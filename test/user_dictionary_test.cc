@@ -49,12 +49,13 @@ static void BuildSysDict() {
 
 static an<DictEntry> FindGraphEntry(UserDictionary* dict,
                                     const string& input,
-                                    const string& text) {
+                                    const string& text,
+                                    size_t min_end_pos = 0) {
   SyllableGraph graph;
   Syllabifier syllabifier;
   if (syllabifier.BuildSyllableGraph(input, *sys_dict->prism(), &graph) <= 0)
     return nullptr;
-  auto result = dict->Lookup(graph, 0);
+  auto result = dict->Lookup(graph, 0, 0, 0, 0.0, min_end_pos);
   if (!result)
     return nullptr;
   for (auto& group : *result) {
@@ -435,6 +436,49 @@ TEST_F(UserDictionaryTest, DeleteFromAnotherInstanceInvalidatesCache) {
   ASSERT_NE(nullptr, DoLookupWords("ni hao", "你好"));
 }
 
+TEST_F(UserDictionaryTest, GraphUpdatesAreVisibleWithIncrementalLowerBound) {
+  DictEntry entry;
+  entry.text = "你好";
+  entry.custom_code = "ni hao";
+  ASSERT_TRUE(ud->UpdateEntry(entry, 1));
+  auto found = FindGraphEntry(ud.get(), "nihao", entry.text, 5);
+  ASSERT_NE(nullptr, found);
+  EXPECT_EQ(1, found->commit_count);
+  EXPECT_DOUBLE_EQ(5.0, found->quality_len);
+  EXPECT_EQ(nullptr, FindGraphEntry(ud.get(), "nihao", entry.text, 6));
+
+  ASSERT_TRUE(ud->UpdateEntry(entry, 1));
+  found = FindGraphEntry(ud.get(), "nihao", entry.text);
+  ASSERT_NE(nullptr, found);
+  EXPECT_EQ(2, found->commit_count);
+  const double previous_weight = found->weight;
+  ASSERT_TRUE(ud->UpdateEntry(entry, 0));
+  found = FindGraphEntry(ud.get(), "nihao", entry.text, 5);
+  ASSERT_NE(nullptr, found);
+  EXPECT_EQ(2, found->commit_count);
+  EXPECT_NE(previous_weight, found->weight);
+
+  ASSERT_TRUE(ud->UpdateEntry(entry, -1));
+  EXPECT_EQ(nullptr, FindGraphEntry(ud.get(), "nihao", entry.text));
+  EXPECT_EQ(nullptr, FindGraphEntry(ud.get(), "nihao", entry.text, 5));
+  ASSERT_TRUE(ud->UpdateEntry(entry, 1));
+  EXPECT_NE(nullptr, FindGraphEntry(ud.get(), "nihao", entry.text, 5));
+}
+
+TEST_F(UserDictionaryTest, GraphAndPredictionKeepStableAndDiscardAgedEntries) {
+  UserDbValue stable;
+  ASSERT_TRUE(db->Update("ni hao \tstable", stable.Pack()));
+  UserDbValue aged;
+  aged.tick = 1;
+  aged.dee = 1e-201;
+  ASSERT_TRUE(db->Update("ni hao \taged", aged.Pack()));
+  ASSERT_TRUE(ud->Reload());
+  EXPECT_NE(nullptr, FindGraphEntry(ud.get(), "nihao", "stable"));
+  EXPECT_EQ(nullptr, FindGraphEntry(ud.get(), "nihao", "aged"));
+  EXPECT_NE(nullptr, DoPredictiveLookup("ni", "stable"));
+  EXPECT_EQ(nullptr, DoPredictiveLookup("ni", "aged"));
+}
+
 TEST_F(UserDictionaryTest, UpdateEntryRoundTrip) {
   AddEntry("ren", "人");
   ASSERT_TRUE(ud->Reload());
@@ -446,4 +490,550 @@ TEST_F(UserDictionaryTest, UpdateEntryRoundTrip) {
   update.custom_code = "ren";
   update.commit_count = e->commit_count;
   ASSERT_TRUE(ud->UpdateEntry(update, 1));
+}
+
+// Additional cache regression cases; appended to user_dictionary_test.cc only after the baseline build.
+TEST_F(UserDictionaryTest, GraphLookupReflectsAddDeleteAndRevive) {
+  DictEntry entry;
+  entry.text = "你好";
+  entry.custom_code = "ni hao ";
+  ASSERT_TRUE(ud->UpdateEntry(entry, 1));
+  ASSERT_NE(nullptr, FindGraphEntry(ud.get(), "nihao", entry.text));
+  ASSERT_TRUE(ud->UpdateEntry(entry, -1));
+  EXPECT_EQ(nullptr, FindGraphEntry(ud.get(), "nihao", entry.text));
+  ASSERT_TRUE(ud->UpdateEntry(entry, 1));
+  EXPECT_NE(nullptr, FindGraphEntry(ud.get(), "nihao", entry.text));
+}
+
+TEST_F(UserDictionaryTest, CachedDeletionAndDeeOnlyUpdateAreVisible) {
+  AddEntry("ni", "你");
+  ASSERT_TRUE(ud->Reload());
+  auto before = FindGraphEntry(ud.get(), "ni", "你");
+  ASSERT_NE(nullptr, before);
+  DictEntry entry;
+  entry.text = "你";
+  entry.custom_code = "ni ";
+  ASSERT_TRUE(ud->UpdateEntry(entry, 0));
+  auto after = FindGraphEntry(ud.get(), "ni", "你");
+  ASSERT_NE(nullptr, after);
+  EXPECT_NE(before->weight, after->weight);
+  ASSERT_TRUE(ud->UpdateEntry(entry, -1));
+  EXPECT_EQ(nullptr, FindGraphEntry(ud.get(), "ni", "你"));
+}
+
+TEST_F(UserDictionaryTest, CachedGraphRespectsIncrementalEndBound) {
+  AddEntry("ni", "你");
+  AddEntry("ni hao", "你好");
+  ASSERT_TRUE(ud->Reload());
+  SyllableGraph graph;
+  Syllabifier syllabifier;
+  ASSERT_GT(syllabifier.BuildSyllableGraph("nihao", *sys_dict->prism(), &graph), 0);
+  auto result = ud->Lookup(graph, 0, 0, 0, 0.0, 3);
+  ASSERT_NE(nullptr, result);
+  EXPECT_EQ(result->end(), result->find(2));
+  EXPECT_NE(result->end(), result->find(5));
+}
+
+TEST_F(UserDictionaryTest, CachedGraphDiscardsDecayedHistoryButKeepsUntickedRows) {
+  UserDbValue aged;
+  aged.commits = 1;
+  aged.dee = 1e-250;
+  aged.tick = 1;
+  ASSERT_TRUE(db->Update("ni \told", aged.Pack()));
+  UserDbValue stable;
+  ASSERT_TRUE(db->Update("ni \tstable", stable.Pack()));
+  ASSERT_TRUE(ud->Reload());
+  EXPECT_EQ(nullptr, FindGraphEntry(ud.get(), "ni", "old"));
+  EXPECT_NE(nullptr, FindGraphEntry(ud.get(), "ni", "stable"));
+}
+
+TEST(UserDictionarySharedCacheTest, WarmGraphQueriesDoNotCreateDbCursors) {
+  BuildSysDict();
+  auto db = New<CountingTestDb>(path{"cursor_cache_test.txt"}, "cursor_cache_test");
+  if (db->Exists()) ASSERT_TRUE(db->Remove());
+  ASSERT_TRUE(db->Open());
+  ASSERT_TRUE(db->MetaUpdate("/tick", "100"));
+  UserDbValue value;
+  value.commits = 2;
+  value.dee = 0.5;
+  value.tick = 50;
+  ASSERT_TRUE(db->Update("ni \t你", value.Pack()));
+  {
+    UserDictionary dict("cursor_cache_test", db);
+    dict.Attach(sys_dict->primary_table(), sys_dict->prism());
+    ASSERT_TRUE(dict.Load());
+    int before = db->full_scans;
+    for (int i = 0; i < 20; ++i)
+      ASSERT_NE(nullptr, FindGraphEntry(&dict, "ni", "你"));
+    EXPECT_EQ(before, db->full_scans);
+  }
+  ASSERT_TRUE(db->Close());
+  ASSERT_TRUE(db->Remove());
+}
+
+TEST_F(UserDictionaryTest, PredictivePendingKeepsDistinctCodesForSameText) {
+  AddEntry("ni hao", "same");
+  ASSERT_TRUE(ud->Reload());
+  DictEntry entry;
+  entry.text = "same";
+  entry.custom_code = "ni ma ";
+  ASSERT_TRUE(ud->UpdateEntry(entry, 1));
+  SyllableGraph graph;
+  Syllabifier syllabifier;
+  ASSERT_GT(syllabifier.BuildSyllableGraph("ni", *sys_dict->prism(), &graph), 0);
+  auto result = ud->Lookup(graph, 0, 0, 1);
+  ASSERT_NE(nullptr, result);
+  int count = 0;
+  for (auto& group : *result) {
+    auto& iter = group.second;
+    while (!iter.exhausted()) {
+      if (iter.Peek()->text == "same") ++count;
+      iter.Next();
+    }
+  }
+  EXPECT_EQ(2, count);
+}
+
+class RejectingCommitCacheDb : public UserDbWrapper<LevelDb> {
+ public:
+  using UserDbWrapper<LevelDb>::UserDbWrapper;
+  int reject_mode = 0;
+  bool CommitTransaction() override {
+    if (reject_mode == 1) return false;
+    if (reject_mode == 2) {
+      AbortTransaction();
+      return false;
+    }
+    return UserDbWrapper<LevelDb>::CommitTransaction();
+  }
+};
+
+TEST(UserDictionarySharedCacheTest, FailedCommitDoesNotPublishOrDiscardPendingData) {
+  BuildSysDict();
+  auto db = New<RejectingCommitCacheDb>(path{"failed_commit_cache.userdb"}, "failed_commit_cache");
+  if (db->Exists()) { ASSERT_TRUE(db->Remove()); }
+  ASSERT_TRUE(db->Open());
+  ASSERT_TRUE(db->MetaUpdate("/tick", "100"));
+  {
+    UserDictionary first("failed_commit_cache", db);
+    UserDictionary second("failed_commit_cache", db);
+    first.Attach(sys_dict->primary_table(), sys_dict->prism());
+    second.Attach(sys_dict->primary_table(), sys_dict->prism());
+    ASSERT_TRUE(first.Load());
+    ASSERT_TRUE(second.Load());
+    DictEntry entry;
+    entry.text = "你好";
+    entry.custom_code = "ni hao ";
+    ASSERT_TRUE(first.NewTransaction());
+    ASSERT_TRUE(first.UpdateEntry(entry, 1));
+    ASSERT_NE(nullptr, FindGraphEntry(&second, "nihao", entry.text));
+    db->reject_mode = 2;
+    EXPECT_FALSE(first.CommitPendingTransaction());
+    EXPECT_EQ(nullptr, FindGraphEntry(&first, "nihao", entry.text));
+    EXPECT_EQ(nullptr, FindGraphEntry(&second, "nihao", entry.text));
+    EXPECT_EQ(100u, first.tick());
+    ASSERT_TRUE(first.NewTransaction());
+    ASSERT_TRUE(first.UpdateEntry(entry, 1));
+    db->reject_mode = 1;
+    EXPECT_FALSE(first.NewTransaction());
+    EXPECT_TRUE(db->in_transaction());
+    EXPECT_NE(nullptr, FindGraphEntry(&second, "nihao", entry.text));
+    db->reject_mode = 0;
+    ASSERT_TRUE(second.CommitPendingTransaction());
+    EXPECT_NE(nullptr, FindGraphEntry(&first, "nihao", entry.text));
+  }
+  ASSERT_TRUE(db->Close());
+  ASSERT_TRUE(db->Remove());
+}
+
+class FailingCacheTestDb : public CountingTestDb {
+ public:
+  using CountingTestDb::CountingTestDb;
+  bool fail_write = false;
+  bool fail_tick = false;
+  bool Update(const string& key, const string& value) override {
+    return !fail_write && CountingTestDb::Update(key, value);
+  }
+  bool MetaUpdate(const string& key, const string& value) override {
+    return !(fail_tick && key == "/tick") && CountingTestDb::MetaUpdate(key, value);
+  }
+};
+
+TEST(UserDictionarySharedCacheTest, FailedWritesDoNotPublishCacheOrTick) {
+  BuildSysDict();
+  auto db = New<FailingCacheTestDb>(path{"failed_cache_test.txt"}, "failed_cache_test");
+  if (db->Exists()) { ASSERT_TRUE(db->Remove()); }
+  ASSERT_TRUE(db->Open());
+  ASSERT_TRUE(db->MetaUpdate("/tick", "100"));
+  {
+    UserDictionary dict("failed_cache_test", db);
+    dict.Attach(sys_dict->primary_table(), sys_dict->prism());
+    ASSERT_TRUE(dict.Load());
+    db->fail_tick = true;
+    EXPECT_FALSE(dict.UpdateTickCount(1));
+    EXPECT_EQ(100u, dict.tick());
+    db->fail_tick = false;
+    db->fail_write = true;
+    DictEntry entry;
+    entry.text = "泥";
+    entry.custom_code = "ni ";
+    EXPECT_FALSE(dict.UpdateEntry(entry, 1));
+    EXPECT_EQ(100u, dict.tick());
+    EXPECT_EQ(nullptr, FindGraphEntry(&dict, "ni", entry.text));
+    db->fail_write = false;
+    ASSERT_TRUE(dict.UpdateEntry(entry, 1));
+    EXPECT_NE(nullptr, FindGraphEntry(&dict, "ni", entry.text));
+  }
+  ASSERT_TRUE(db->Close());
+  ASSERT_TRUE(db->Remove());
+}
+
+TEST_F(UserDictionaryTest, EncodedPrefixUsesOnePendingKey) {
+  DictEntry entry;
+  entry.text = "你好";
+  entry.custom_code = "ni hao";
+  const string prefix = "\x7f" "enc\x1f";
+  ASSERT_TRUE(ud->UpdateEntry(entry, 1, prefix));
+  ASSERT_TRUE(ud->UpdateEntry(entry, 1, prefix));
+  UserDictEntryIterator iter;
+  ASSERT_EQ(1u, ud->LookupWords(&iter, prefix + "ni hao", false));
+  ASSERT_NE(nullptr, iter.Peek());
+  EXPECT_EQ(2, iter.Peek()->commit_count);
+}
+
+TEST_F(UserDictionaryTest, PendingPrefixKeepsEachSpellingProperties) {
+  DictEntry entry;
+  entry.text = "pending-exact";
+  entry.custom_code = "ni ";
+  ASSERT_TRUE(ud->UpdateEntry(entry, 1));
+  SyllableGraph graph;
+  Syllabifier syllabifier;
+  ASSERT_GT(syllabifier.BuildSyllableGraph("ni", *sys_dict->prism(), &graph), 0);
+  ASSERT_EQ(1u, graph.indices.at(0).size());
+  auto& props = graph.indices.at(0).begin()->second;
+  ASSERT_FALSE(props.empty());
+  EdgeProperties alternate = *props.front();
+  alternate.end_pos = 3;
+  alternate.credibility -= 0.75;
+  alternate.type = kFuzzySpelling;
+  props.push_back(&alternate);
+  graph.input_length = graph.interpreted_length = 3;
+  auto result = ud->Lookup(graph, 0);
+  ASSERT_NE(nullptr, result);
+  ASSERT_EQ(2u, result->size());
+  auto normal = result->at(2).Peek();
+  auto fuzzy = result->at(3).Peek();
+  ASSERT_NE(nullptr, normal);
+  ASSERT_NE(nullptr, fuzzy);
+  EXPECT_EQ(entry.text, normal->text);
+  EXPECT_EQ(entry.text, fuzzy->text);
+  EXPECT_DOUBLE_EQ(normal->weight - 0.75, fuzzy->weight);
+  EXPECT_DOUBLE_EQ(2.0, normal->quality_len);
+  EXPECT_DOUBLE_EQ(0.0, fuzzy->quality_len);
+  result = ud->Lookup(graph, 0, 0, 0, 0.0, 3);
+  ASSERT_NE(nullptr, result);
+  EXPECT_EQ(result->end(), result->find(2));
+  EXPECT_NE(result->end(), result->find(3));
+  alternate.type = kAbbreviation;
+  result = ud->Lookup(graph, 0);
+  ASSERT_NE(nullptr, result);
+  EXPECT_EQ(result->end(), result->find(3));
+}
+
+TEST_F(UserDictionaryTest, PendingPrefixMixPreservesPredictionAndOverrides) {
+  AddEntry("ni", "exact");
+  AddEntry("ni hao", "removed");
+  AddEntry("ni ma", "same");
+  ASSERT_TRUE(ud->Reload());
+  DictEntry entry;
+  entry.custom_code = "ni hao ";
+  entry.text = "removed";
+  ASSERT_TRUE(ud->UpdateEntry(entry, -1));
+  entry.text = "same";
+  ASSERT_TRUE(ud->UpdateEntry(entry, 1));
+  entry.custom_code = "ni ma ";
+  ASSERT_TRUE(ud->UpdateEntry(entry, 1));
+  entry.custom_code = "hao ni ";
+  entry.text = "unrelated";
+  ASSERT_TRUE(ud->UpdateEntry(entry, 1));
+  SyllableGraph graph;
+  Syllabifier syllabifier;
+  ASSERT_GT(syllabifier.BuildSyllableGraph("ni", *sys_dict->prism(), &graph), 0);
+  auto result = ud->Lookup(graph, 0, 0, 1);
+  ASSERT_NE(nullptr, result);
+  auto& iter = result->at(2);
+  ASSERT_NE(nullptr, iter.Peek());
+  EXPECT_EQ("exact", iter.Peek()->text);
+  EXPECT_TRUE(iter.Peek()->IsExactMatch());
+  set<Code> codes;
+  int same_count = 0;
+  while (!iter.exhausted()) {
+    auto e = iter.Peek();
+    EXPECT_NE("removed", e->text);
+    EXPECT_NE("unrelated", e->text);
+    if (e->text == "same") {
+      ++same_count;
+      codes.insert(e->code);
+      EXPECT_EQ(1u, e->matching_code_size);
+    }
+    iter.Next();
+  }
+  EXPECT_EQ(2, same_count);
+  EXPECT_EQ(2u, codes.size());
+  EXPECT_NE(nullptr, FindGraphEntry(ud.get(), "nihao", "same", 5));
+  EXPECT_EQ(nullptr, FindGraphEntry(ud.get(), "nihao", "removed", 5));
+}
+
+TEST(UserDictionarySharedCacheTest, RepeatedLearningDoesNotRebuildWholeCache) {
+  BuildSysDict();
+  auto db = New<CountingTestDb>(path{"learning_cache_test.txt"}, "learning_cache_test");
+  if (db->Exists()) { ASSERT_TRUE(db->Remove()); }
+  ASSERT_TRUE(db->Open());
+  ASSERT_TRUE(db->MetaUpdate("/tick", "100"));
+  {
+    UserDictionary dict("learning_cache_test", db);
+    dict.Attach(sys_dict->primary_table(), sys_dict->prism());
+    ASSERT_TRUE(dict.Load());
+    const int scans = db->full_scans;
+    DictEntry entry;
+    entry.text = "你";
+    entry.custom_code = "ni ";
+    for (int i = 0; i < 200; ++i) {
+      ASSERT_TRUE(dict.UpdateEntry(entry, 1));
+      ASSERT_NE(nullptr, FindGraphEntry(&dict, "ni", entry.text));
+    }
+    auto found = FindGraphEntry(&dict, "ni", entry.text);
+    ASSERT_NE(nullptr, found);
+    EXPECT_EQ(200, found->commit_count);
+    EXPECT_EQ(scans, db->full_scans);
+  }
+  ASSERT_TRUE(db->Close());
+  ASSERT_TRUE(db->Remove());
+}
+
+class ReloadTestAccessor : public DbAccessor {
+ public:
+  explicit ReloadTestAccessor(vector<std::pair<string, string>> records)
+      : records_(std::move(records)) {}
+
+  bool Reset() override {
+    index_ = 0;
+    return !exhausted();
+  }
+  bool Jump(const string& key) override {
+    index_ = 0;
+    while (!exhausted() && records_[index_].first < key)
+      ++index_;
+    return !exhausted();
+  }
+  bool GetNextRecord(string* key, string* value) override {
+    if (exhausted())
+      return false;
+    *key = records_[index_].first;
+    *value = records_[index_++].second;
+    return true;
+  }
+  bool exhausted() override { return index_ == records_.size(); }
+
+ private:
+  vector<std::pair<string, string>> records_;
+  size_t index_ = 0;
+};
+
+class ReloadTestDb : public CountingTestDb {
+ public:
+  using CountingTestDb::CountingTestDb;
+  ~ReloadTestDb() override { Close(); }
+
+  bool Open() override { return loaded_ = true; }
+  bool Close() override {
+    loaded_ = false;
+    return true;
+  }
+  an<DbAccessor> Query(const string& key) override {
+    if (key.empty() && failed_scans > 0) {
+      ++full_scans;
+      --failed_scans;
+      return nullptr;
+    }
+    if (key.empty() && !scan_keys.empty()) {
+      ++full_scans;
+      vector<std::pair<string, string>> records;
+      for (const auto& scan_key : scan_keys)
+        records.emplace_back(scan_key, data_.at(scan_key));
+      return New<ReloadTestAccessor>(std::move(records));
+    }
+    return CountingTestDb::Query(key);
+  }
+
+  vector<string> scan_keys;
+  int failed_scans = 0;
+};
+
+class UserDictionaryReloadTest : public ::testing::Test {
+ protected:
+  static void SetUpTestSuite() { BuildSysDict(); }
+
+  void SetUp() override {
+    db = New<ReloadTestDb>(path{"unused_reload_test.txt"}, "reload_test");
+    ASSERT_TRUE(db->Open());
+    ASSERT_TRUE(db->MetaUpdate("/tick", "100"));
+    dict = std::make_unique<UserDictionary>("reload_test", db);
+    dict->Attach(sys_dict->primary_table(), sys_dict->prism());
+    ASSERT_TRUE(dict->Load());
+  }
+
+  void AddEntry(const string& code, const string& text, int commits = 1) {
+    UserDbValue value;
+    value.commits = commits;
+    value.dee = 0.5;
+    value.tick = 50;
+    ASSERT_TRUE(db->Update(code + " \t" + text, value.Pack()));
+  }
+
+  an<ReloadTestDb> db;
+  the<UserDictionary> dict;
+};
+
+TEST_F(UserDictionaryReloadTest, SameTickExternalUpdateAndEraseAreVisible) {
+  AddEntry("ni", "updated");
+  ASSERT_TRUE(dict->Reload());
+  auto entry = FindGraphEntry(dict.get(), "ni", "updated");
+  ASSERT_NE(nullptr, entry);
+  ASSERT_EQ(1, entry->commit_count);
+
+  AddEntry("ni", "updated", 7);
+  AddEntry("ni hao", "added");
+  ASSERT_TRUE(dict->Reload());
+  EXPECT_EQ(100u, dict->tick());
+  entry = FindGraphEntry(dict.get(), "ni", "updated");
+  ASSERT_NE(nullptr, entry);
+  EXPECT_EQ(7, entry->commit_count);
+  EXPECT_NE(nullptr, FindGraphEntry(dict.get(), "nihao", "added"));
+
+  ASSERT_TRUE(db->Erase("ni \tupdated"));
+  ASSERT_TRUE(dict->Reload());
+  EXPECT_EQ(100u, dict->tick());
+  EXPECT_EQ(nullptr, FindGraphEntry(dict.get(), "ni", "updated"));
+  EXPECT_NE(nullptr, FindGraphEntry(dict.get(), "nihao", "added"));
+}
+
+TEST_F(UserDictionaryReloadTest, AccessorOrderIsCheckedByParsedCodeAndText) {
+#if RIME_USER_DICT_CACHE_ENABLED
+  AddEntry("ni", "exact-a");
+  AddEntry("ni", "exact-z");
+  AddEntry("ni hao", "long-a");
+  AddEntry("ni hao", "long-z");
+  const string control_code = "ni \x01";
+  AddEntry(control_code, "control");
+  const string control_key = control_code + " \tcontrol";
+  ASSERT_LT(control_key, "ni \texact-a");
+  ASSERT_GT(control_code + " ", "ni ");
+  const vector<vector<string>> orders = {
+      {},  // Raw key order differs from parsed code order at the control byte.
+      {"ni hao \tlong-z", "ni hao \tlong-a", control_key,
+       "ni \texact-z", "ni \texact-a"},
+      {"ni \texact-z", "ni \texact-a", control_key,
+       "ni hao \tlong-z", "ni hao \tlong-a"}};
+  for (size_t i = 0; i < orders.size(); ++i) {
+    SCOPED_TRACE(i);
+    db->scan_keys = orders[i];
+    ASSERT_TRUE(dict->Reload());
+    SyllableGraph graph;
+    Syllabifier syllabifier;
+    ASSERT_GT(syllabifier.BuildSyllableGraph("nihao", *sys_dict->prism(), &graph),
+              0);
+    auto result = dict->Lookup(graph, 0);
+    ASSERT_NE(nullptr, result);
+    for (const auto& group : vector<std::pair<size_t, vector<string>>>{
+             {2, {"exact-a", "exact-z"}}, {5, {"long-a", "long-z"}}}) {
+      auto found = result->find(group.first);
+      ASSERT_NE(result->end(), found);
+      vector<string> texts;
+      auto& iter = found->second;
+      while (!iter.exhausted()) {
+        ASSERT_NE(nullptr, iter.Peek());
+        texts.push_back(iter.Peek()->text);
+        iter.Next();
+      }
+      EXPECT_EQ(group.second, texts);
+    }
+  }
+#else
+  GTEST_SKIP() << "User dictionary cache is disabled";
+#endif
+}
+
+TEST_F(UserDictionaryReloadTest, FailedRebuildFallsBackAndRecovers) {
+#if RIME_USER_DICT_CACHE_ENABLED
+  AddEntry("ni", "before");
+  ASSERT_TRUE(dict->Reload());
+  ASSERT_NE(nullptr, FindGraphEntry(dict.get(), "ni", "before"));
+  ASSERT_TRUE(db->Erase("ni \tbefore"));
+  AddEntry("ni", "after");
+  db->failed_scans = 2;
+  EXPECT_FALSE(dict->Reload());
+  EXPECT_NE(nullptr, FindGraphEntry(dict.get(), "ni", "after"));
+  EXPECT_EQ(0, db->failed_scans);
+  ASSERT_TRUE(dict->Reload());
+  EXPECT_EQ(nullptr, FindGraphEntry(dict.get(), "ni", "before"));
+  EXPECT_NE(nullptr, FindGraphEntry(dict.get(), "ni", "after"));
+  const int scans = db->full_scans;
+  EXPECT_NE(nullptr, FindGraphEntry(dict.get(), "ni", "after"));
+  EXPECT_EQ(scans, db->full_scans);
+#else
+  GTEST_SKIP() << "User dictionary cache is disabled";
+#endif
+}
+
+TEST(UserDictionarySharedCacheTest, ReloadDuringTransactionDoesNotLeakAfterAbort) {
+#if RIME_USER_DICT_CACHE_ENABLED
+  BuildSysDict();
+  auto db = New<UserDbWrapper<LevelDb>>(path{"reload_abort_test.userdb"},
+                                       "reload_abort_test");
+  if (db->Exists())
+    ASSERT_TRUE(db->Remove());
+  ASSERT_TRUE(db->Open());
+  ASSERT_TRUE(db->MetaUpdate("/tick", "100"));
+  UserDbValue value;
+  value.commits = 3;
+  value.dee = 0.5;
+  value.tick = 50;
+  ASSERT_TRUE(db->Update("ni \tbaseline", value.Pack()));
+  {
+    UserDictionary first("reload_abort_test", db);
+    UserDictionary second("reload_abort_test", db);
+    first.Attach(sys_dict->primary_table(), sys_dict->prism());
+    second.Attach(sys_dict->primary_table(), sys_dict->prism());
+    ASSERT_TRUE(first.Load());
+    ASSERT_TRUE(second.Load());
+    ASSERT_TRUE(first.NewTransaction());
+    DictEntry entry;
+    entry.custom_code = "ni ";
+    entry.text = "baseline";
+    ASSERT_TRUE(first.UpdateEntry(entry, -1));
+    entry.text = "pending";
+    ASSERT_TRUE(first.UpdateEntry(entry, 1));
+    ASSERT_TRUE(second.Reload());
+    EXPECT_TRUE(db->in_transaction());
+    EXPECT_EQ(nullptr, FindGraphEntry(&first, "ni", "baseline"));
+    EXPECT_NE(nullptr, FindGraphEntry(&second, "ni", "pending"));
+    ASSERT_TRUE(first.RevertRecentTransaction());
+    EXPECT_FALSE(db->in_transaction());
+    EXPECT_EQ(100u, first.tick());
+    EXPECT_EQ(100u, second.tick());
+    for (auto* dict : {&first, &second}) {
+      EXPECT_EQ(nullptr, FindGraphEntry(dict, "ni", "pending"));
+      auto baseline = FindGraphEntry(dict, "ni", "baseline");
+      ASSERT_NE(nullptr, baseline);
+      EXPECT_EQ(3, baseline->commit_count);
+      ASSERT_TRUE(dict->Reload());
+      EXPECT_EQ(nullptr, FindGraphEntry(dict, "ni", "pending"));
+    }
+  }
+  ASSERT_TRUE(db->Close());
+  ASSERT_TRUE(db->Remove());
+#else
+  GTEST_SKIP() << "User dictionary cache is disabled";
+#endif
 }

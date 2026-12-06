@@ -63,29 +63,12 @@ RIME_DEPRECATED void RimeFinalize() {
 }
 
 RIME_DEPRECATED Bool RimeStartMaintenance(Bool full_check) {
-  LoadModules(kDeployerModules);
-  Deployer& deployer(Service::instance().deployer());
-  deployer.RunTask("clean_old_log_files");
-  if (!deployer.RunTask("installation_update")) {
-    return False;
-  }
-  if (!full_check) {
-    TaskInitializer args{
-        vector<path>{
-            deployer.user_data_dir,
-            deployer.shared_data_dir,
-        },
-    };
-    if (!deployer.RunTask("detect_modifications", args)) {
-      return False;
-    }
-    LOG(INFO) << "changes detected; starting maintenance.";
-  }
-  deployer.ScheduleTask("workspace_update");
-  deployer.ScheduleTask("user_dict_upgrade");
-  deployer.ScheduleTask("cleanup_trash");
-  deployer.StartMaintenance();
-  return True;
+  auto receipt = StartMaintenanceWithReceipt(full_check != False);
+#ifdef RIME_NO_THREADING
+  return Bool(receipt && receipt->succeeded());
+#else
+  return Bool(receipt != nullptr);
+#endif
 }
 
 RIME_DEPRECATED Bool RimeStartMaintenanceOnWorkspaceChange() {
@@ -136,12 +119,12 @@ RIME_DEPRECATED Bool RimeDeployConfigFile(const char* file_name,
 }
 
 RIME_DEPRECATED Bool RimeSyncUserData() {
-  Service::instance().CleanupAllSessions();
-  Deployer& deployer(Service::instance().deployer());
-  deployer.ScheduleTask("installation_update");
-  deployer.ScheduleTask("backup_config_files");
-  deployer.ScheduleTask("user_dict_sync");
-  return Bool(deployer.StartMaintenance());
+  auto receipt = StartUserDataSyncWithReceipt();
+#ifdef RIME_NO_THREADING
+  return Bool(receipt && receipt->succeeded());
+#else
+  return Bool(receipt != nullptr);
+#endif
 }
 
 // session management

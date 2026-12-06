@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright RIME Developers
 // Distributed under the BSD License
 //
@@ -112,6 +112,40 @@ TEST_F(RimeDictionaryTest, ScriptLookupWithExclude) {
   EXPECT_EQ(g.interpreted_length, g.input_length);
   auto c = dict_->Lookup(g, 0, &blacklist);
   EXPECT_TRUE(!c);
+}
+
+TEST_F(RimeDictionaryTest, MultiStartLookupWithExclude) {
+  rime::SyllableGraph graph;
+  rime::Syllabifier syllabifier;
+  ASSERT_GT(syllabifier.BuildSyllableGraph("gei", *dict_->prism(), &graph), 0);
+  const rime::hash_set<rime::string> blacklist{"\xe7\xbb\x99"};
+  EXPECT_TRUE(dict_->LookupAll(graph, {0}, &blacklist).empty());
+}
+
+TEST_F(RimeDictionaryTest, FilteringRemovesOnlyExhaustedBuckets) {
+  rime::SyllableGraph graph;
+  rime::Syllabifier syllabifier;
+  ASSERT_GT(syllabifier.BuildSyllableGraph("shurufa", *dict_->prism(), &graph), 0);
+  auto before = dict_->Lookup(graph, 0);
+  ASSERT_TRUE(before && before->count(3) && before->count(7));
+  rime::hash_set<rime::string> blacklist;
+  auto bucket = before->at(3);
+  while (!bucket.exhausted()) {
+    blacklist.insert(bucket.Peek()->text);
+    bucket.Next();
+  }
+  auto check = [](const rime::an<rime::DictEntryCollector>& result) {
+    ASSERT_TRUE(result);
+    EXPECT_EQ(0, result->count(3));
+    ASSERT_TRUE(result->count(7));
+    EXPECT_FALSE(result->at(7).exhausted());
+    for (const auto& group : *result)
+      EXPECT_FALSE(group.second.exhausted());
+  };
+  check(dict_->Lookup(graph, 0, &blacklist));
+  auto multi = dict_->LookupAll(graph, {0}, &blacklist);
+  ASSERT_TRUE(multi.count(0));
+  check(multi.at(0));
 }
 
 // Entries of a predictive lookup come out best first: shorter remaining code,

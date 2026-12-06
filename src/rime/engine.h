@@ -34,6 +34,8 @@ class Engine : public Messenger {
 
   Engine* active_engine() { return active_engine_ ? active_engine_ : this; }
   void set_active_engine(Engine* engine = nullptr) { active_engine_ = engine; }
+  virtual bool lua_components_initialized_ok() const { return true; }
+  virtual bool component_initialization_ok() const { return true; }
 
   RIME_DLL static Engine* Create();
 

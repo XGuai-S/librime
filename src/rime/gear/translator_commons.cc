@@ -5,6 +5,7 @@
 // 2012-04-22 GONG Chen <chen.sst@gmail.com>
 //
 #include <algorithm>
+#include <iterator>
 #include <boost/range/adaptor/reversed.hpp>
 #include <rime/config.h>
 #include <rime/schema.h>
@@ -57,32 +58,28 @@ void Spans::Clear() {
 }
 
 size_t Spans::PreviousStop(size_t caret_pos) const {
-  for (auto x : boost::adaptors::reverse(vertices_)) {
-    if (x < caret_pos)
-      return x;
-  }
-  return caret_pos;
+  // vertices_ 始终有序（见 AddVertex），用二分找「< caret_pos 的最大值」，
+  // 从 O(n) 线性扫描降为 O(log n)。语义与旧实现完全一致（无则返回 caret_pos）。
+  auto it = std::lower_bound(vertices_.begin(), vertices_.end(), caret_pos);
+  if (it == vertices_.begin())
+    return caret_pos;
+  return *std::prev(it);
 }
 
 size_t Spans::NextStop(size_t caret_pos) const {
-  for (auto x : vertices_) {
-    if (x > caret_pos)
-      return x;
-  }
-  return caret_pos;
+  // 二分找「> caret_pos 的最小值」，语义与旧线性扫描一致（无则返回 caret_pos）。
+  auto it = std::upper_bound(vertices_.begin(), vertices_.end(), caret_pos);
+  if (it == vertices_.end())
+    return caret_pos;
+  return *it;
 }
 
 size_t Spans::Count(size_t start_pos, size_t end_pos) const {
-  size_t count = 0;
-  for (auto v : vertices_) {
-    if (v <= start_pos)
-      continue;
-    else if (v > end_pos)
-      break;
-    else
-      ++count;
-  }
-  return count;
+  // 统计满足 start_pos < v <= end_pos 的顶点数。vertices_ 有序，
+  // 等价于 upper_bound(end) - upper_bound(start)，O(n) → O(log n)。
+  auto lo = std::upper_bound(vertices_.begin(), vertices_.end(), start_pos);
+  auto hi = std::upper_bound(vertices_.begin(), vertices_.end(), end_pos);
+  return static_cast<size_t>(std::distance(lo, hi));
 }
 
 bool Spans::HasVertex(size_t vertex) const {

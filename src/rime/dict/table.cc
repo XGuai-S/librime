@@ -675,8 +675,8 @@ bool Table::QueryMulti(const SyllableGraph& syll_graph,
   // 多起点 BFS：队列元素携带来源 start（结果分组键）与当前遍历位置。
   // min_end_pos == 0 means no lower bound (default); otherwise only
   // collect entries ending at or beyond it (T9 incremental compose).
-  // min_start_pos > 0 时（T9 增量），advance 只进入 >= min_start_pos
-  // 的位置：从更低位置出发即使走满 3 层索引也到不了新桶区域。
+  // min_start_pos 是调用方指定的起点/推进下界；长词增量查询传 0，
+  // 以免按索引深度裁掉可经 extra_code 抵达下界的词。
   struct QueueItem {
     size_t origin;       // 结果分组的来源 start
     size_t current_pos;  // BFS 当前位置
@@ -701,16 +701,12 @@ bool Table::QueryMulti(const SyllableGraph& syll_graph,
     if (index == syll_graph.indices.end()) {
       continue;
     }
-    // min_end_pos == 0 means no lower bound (default); otherwise only
-    // collect entries ending at or beyond it (T9 incremental compose).
-    bool collect_here = min_end_pos == 0 || current_pos >= min_end_pos;
     if (query.level() == Code::kIndexCodeMaxLength) {
-      if (collect_here) {
-        TableAccessor accessor(query.Access(-1));
-        if (!accessor.exhausted()) {
-          (*result)[static_cast<int>(item.origin)][static_cast<int>(current_pos)]
-              .push_back(accessor);
-        }
+      // extra_code may reach min_end_pos even when this index position cannot.
+      TableAccessor accessor(query.Access(-1));
+      if (!accessor.exhausted()) {
+        (*result)[static_cast<int>(item.origin)][static_cast<int>(current_pos)]
+            .push_back(accessor);
       }
       continue;
     }
